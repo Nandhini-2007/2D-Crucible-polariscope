@@ -4,12 +4,16 @@ const ctx = canvas.getContext('2d');
 const game = {
   state: 'playing',   // menu | playing | win | lose
   level: 1,
-  time: 0,
+  time: 0,            // total running time (used for animation)
   width: canvas.width,
   height: canvas.height,
   bridgesDone: 0,
   bridgesTotal: 0,
-  complete: false     // true when every bridge is highlighted
+  complete: false,    // true when every bridge is highlighted
+  timeLimit: 90,      // seconds allowed for this level
+  timeLeft: 90,       // countdown shown in the HUD
+  timeUp: false,      // true when the countdown reaches zero
+  toast: { text: '', life: 0 }
 };
 
 // ---------- Layout (reused by later phases) ----------
@@ -447,6 +451,7 @@ function updateBridges(dt) {
       if (b.progress >= 1) {
         b.done = true;
         b.flash = 1;
+        showToast('Bridge ' + b.id + ' highlighted!');
       }
     }
 
@@ -565,12 +570,117 @@ function drawBridges() {
   for (const b of bridges) drawBridge(b);
 }
 
+// ---------- HUD ----------
+function showToast(text) {
+  game.toast.text = text;
+  game.toast.life = 2.2;
+}
+
+function formatTime(sec) {
+  const s = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+}
+
+function updateHUD(dt) {
+  // countdown runs only while the level is still being played
+  if (game.state === 'playing' && !game.complete && !game.timeUp) {
+    game.timeLeft -= dt;
+    if (game.timeLeft <= 0) {
+      game.timeLeft = 0;
+      game.timeUp = true;
+    }
+  }
+  game.toast.life = Math.max(0, game.toast.life - dt);
+}
+
+function drawHUD() {
+  const W = game.width;
+
+  // top bar sits inside the ceiling beam
+  ctx.fillStyle = 'rgba(10, 6, 4, 0.9)';
+  ctx.fillRect(0, 0, W, LAYOUT.ceilingY - 4);
+  ctx.fillStyle = '#ff7a1a';
+  ctx.fillRect(0, LAYOUT.ceilingY - 5, W, 1);
+
+  ctx.textBaseline = 'middle';
+  const cy = (LAYOUT.ceilingY - 5) / 2;
+
+  // level + selected filter (left)
+  ctx.font = 'bold 16px monospace';
+  ctx.fillStyle = '#ffb066';
+  ctx.fillText('LEVEL ' + game.level, 16, cy);
+  ctx.font = '13px monospace';
+  ctx.fillStyle = '#c9a07a';
+  ctx.fillText('Filter #' + (selected + 1), 112, cy);
+
+  // progress bar (center): one segment per bridge, partial fill while holding
+  const barW = 300, barH = 16;
+  const barX = W / 2 - barW / 2;
+  const barY = cy - barH / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(barX, barY, barW, barH);
+
+  let sum = 0;
+  for (const b of bridges) sum += b.done ? 1 : b.progress;
+  const frac = bridges.length ? sum / bridges.length : 0;
+  ctx.fillStyle = game.complete ? '#7dff9a' : '#ffb347';
+  ctx.fillRect(barX, barY, barW * frac, barH);
+
+  // segment dividers
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  for (let i = 1; i < bridges.length; i++) {
+    ctx.fillRect(barX + (barW * i) / bridges.length - 1, barY, 2, barH);
+  }
+  ctx.strokeStyle = '#7a5a42';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(barX, barY, barW, barH);
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 12px monospace';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('BRIDGES ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, cy + 1);
+
+  // timer (right): flashes red when under 15 seconds
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 18px monospace';
+  const low = game.timeLeft < 15 && !game.complete;
+  const blink = Math.floor(game.time * 4) % 2 === 0;
+  ctx.fillStyle = low ? (blink ? '#ff4a3a' : '#ffb0a0') : '#ffd27a';
+  ctx.fillText('TIME ' + formatTime(game.timeLeft), W - 16, cy);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+
+  // controls hint (bottom, over the floor)
+  ctx.font = '12px monospace';
+  ctx.fillStyle = '#8a6a50';
+  ctx.textAlign = 'center';
+  ctx.fillText('Drag / wheel / A-D: rotate filter     1-3, Tab, Q, E: select filter', W / 2, game.height - 14);
+  ctx.textAlign = 'left';
+
+  // toast message (bridge completed, etc.)
+  if (game.toast.life > 0) {
+    const a = Math.min(1, game.toast.life * 2);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(W / 2 - 130, 52, 260, 30);
+    ctx.fillStyle = '#7dff9a';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(game.toast.text, W / 2, 72);
+    ctx.textAlign = 'left';
+    ctx.globalAlpha = 1;
+  }
+}
+
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
 
   updatePolariscopes(dt);
   updateBridges(dt);
+  updateHUD(dt);
 
   if (Math.random() < dt * 6) spawnBubble();
 
@@ -685,24 +795,16 @@ function draw() {
   drawSlagPool();
   drawBridges();
   drawPolariscopes();
+  drawHUD();
 
-  // temporary debug text (removed in Phase 7 when the HUD arrives)
-  ctx.fillStyle = '#ffb066';
-  ctx.font = '16px monospace';
-  ctx.fillText('Crucible Polariscope  |  Highlighted: ' + game.bridgesDone + '/' + game.bridgesTotal +
-               '  |  Time: ' + game.time.toFixed(1) + 's', 60, 28);
-
-  ctx.font = '13px monospace';
-  ctx.fillText('Click/drag a filter, or 1-3 / Tab / Q / E to select, A/D or wheel to rotate', 60, 520);
-
-  // temporary win banner (real win screen arrives in Phase 8)
-  if (game.complete) {
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  // temporary end banners (real win / lose screens arrive in Phase 8)
+  if (game.complete || game.timeUp) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(250, 255, 460, 50);
-    ctx.fillStyle = '#7dff9a';
     ctx.font = '22px monospace';
     ctx.textAlign = 'center';
-    ctx.fillText('ALL BRIDGES HIGHLIGHTED!', 480, 288);
+    ctx.fillStyle = game.complete ? '#7dff9a' : '#ff6a5a';
+    ctx.fillText(game.complete ? 'ALL BRIDGES HIGHLIGHTED!' : "TIME'S UP!", 480, 288);
     ctx.textAlign = 'left';
   }
 }
