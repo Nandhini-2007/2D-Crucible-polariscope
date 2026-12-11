@@ -25,7 +25,7 @@ const input = {
 };
 
 window.addEventListener('keydown', e => {
-  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(e.code)) {
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Tab'].includes(e.code)) {
     e.preventDefault();
   }
   if (!input.keys[e.code]) input.pressed[e.code] = true;
@@ -128,85 +128,215 @@ function spawnBubble() {
   });
 }
 
-// ---------- Test dial (temporary, replaced by real filters in Phase 4) ----------
-const testDial = {
-  x: 480,
-  y: 250,
-  radius: 60,
-  angle: 0,
-  speed: 2.6,        // radians per second (keyboard)
-  dragging: false
-};
-let dragStartAngle = 0;
-let dragStartDial = 0;
+// ---------- Polariscopes (cross-filter mechanisms) ----------
+// Each polariscope hangs from the ceiling: lamp -> fixed polarizer -> rotating
+// cross-filter (analyzer) -> beam shining down onto the bridge area.
+// "target" is the filter angle (radians, symmetric every 180 deg) that makes
+// the stress lines clearest. Phase 5 and 6 will use "align" to reveal them.
+const FILTER_RADIUS = 38;
+const FILTER_SPEED = 2.4;          // radians per second (keyboard)
 
-function updateTestDial(dt) {
-  const d = testDial;
+const polariscopes = [];
 
-  // keyboard: A / D or Left / Right
-  if (isHeld('KeyA', 'ArrowLeft')) d.angle -= d.speed * dt;
-  if (isHeld('KeyD', 'ArrowRight')) d.angle += d.speed * dt;
+function makePolariscope(x, y, targetDeg) {
+  return {
+    id: polariscopes.length + 1,
+    x, y,
+    r: FILTER_RADIUS,
+    angle: 0,                       // current filter rotation (radians)
+    target: targetDeg * Math.PI / 180,
+    align: 0,                       // 0 = useless angle, 1 = perfect angle
+    dragging: false,
+    dragStartAngle: 0,
+    dragStartFilter: 0
+  };
+}
 
-  // mouse wheel
-  d.angle += input.wheel * 0.15;
+let selected = 0;                   // index of the active polariscope
 
-  // mouse drag: click on the dial, then rotate around its center
-  const mx = input.mouse.x - d.x;
-  const my = input.mouse.y - d.y;
-  const dist = Math.hypot(mx, my);
+function setupPolariscopes() {
+  polariscopes.length = 0;
+  polariscopes.push(makePolariscope(300, 175, 50));
+  polariscopes.push(makePolariscope(480, 175, 110));
+  polariscopes.push(makePolariscope(660, 175, 20));
+  selected = 0;
+}
+setupPolariscopes();
 
-  if (input.mouse.clicked && dist <= d.radius + 10) {
-    d.dragging = true;
-    dragStartAngle = Math.atan2(my, mx);
-    dragStartDial = d.angle;
+// how close the filter is to its best angle: 1 = perfect, 0 = worst
+function computeAlign(p) {
+  const diff = angleDiff(p.angle, p.target);
+  const c = Math.cos(diff);            // period is 180 deg for polarizers
+  return c * c;
+}
+
+function polariscopeUnderMouse() {
+  for (let i = 0; i < polariscopes.length; i++) {
+    const p = polariscopes[i];
+    if (Math.hypot(input.mouse.x - p.x, input.mouse.y - p.y) <= p.r + 10) return i;
   }
-  if (!input.mouse.down) d.dragging = false;
+  return -1;
+}
 
-  if (d.dragging) {
-    const current = Math.atan2(my, mx);
-    d.angle = dragStartDial + angleDiff(current, dragStartAngle);
+function updatePolariscopes(dt) {
+  const n = polariscopes.length;
+
+  // select with number keys or Tab / Q / E
+  if (wasPressed('Digit1') && n > 0) selected = 0;
+  if (wasPressed('Digit2') && n > 1) selected = 1;
+  if (wasPressed('Digit3') && n > 2) selected = 2;
+  if (wasPressed('Tab', 'KeyE')) selected = (selected + 1) % n;
+  if (wasPressed('KeyQ')) selected = (selected - 1 + n) % n;
+
+  const hover = polariscopeUnderMouse();
+
+  // click a filter: select it and start dragging
+  if (input.mouse.clicked && hover >= 0) {
+    selected = hover;
+    const p = polariscopes[hover];
+    p.dragging = true;
+    p.dragStartAngle = Math.atan2(input.mouse.y - p.y, input.mouse.x - p.x);
+    p.dragStartFilter = p.angle;
+  }
+
+  for (let i = 0; i < n; i++) {
+    const p = polariscopes[i];
+
+    if (!input.mouse.down) p.dragging = false;
+
+    if (p.dragging) {
+      const current = Math.atan2(input.mouse.y - p.y, input.mouse.x - p.x);
+      p.angle = p.dragStartFilter + angleDiff(current, p.dragStartAngle);
+    }
+
+    // keyboard affects the selected filter
+    if (i === selected) {
+      if (isHeld('KeyA', 'ArrowLeft')) p.angle -= FILTER_SPEED * dt;
+      if (isHeld('KeyD', 'ArrowRight')) p.angle += FILTER_SPEED * dt;
+    }
+  }
+
+  // wheel: hovered filter first, otherwise the selected one
+  if (input.wheel !== 0) {
+    const t = hover >= 0 ? hover : selected;
+    polariscopes[t].angle += input.wheel * 0.12;
+    if (hover >= 0) selected = hover;
+  }
+
+  // keep angles small and compute alignment
+  for (const p of polariscopes) {
+    p.angle = ((p.angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    p.align = computeAlign(p);
   }
 }
 
-function drawTestDial() {
-  const d = testDial;
-  ctx.save();
-  ctx.translate(d.x, d.y);
+function drawPolariscope(p, index) {
+  const isSel = index === selected;
+  const hover = polariscopeUnderMouse() === index;
 
-  // outer ring
-  ctx.strokeStyle = d.dragging ? '#ffd27a' : '#ff9a3c';
-  ctx.lineWidth = 5;
+  // support chains from the ceiling
+  ctx.strokeStyle = '#4a3a30';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([6, 4]);
   ctx.beginPath();
-  ctx.arc(0, 0, d.radius, 0, Math.PI * 2);
+  ctx.moveTo(p.x, LAYOUT.ceilingY);
+  ctx.lineTo(p.x, p.y - 62);
   ctx.stroke();
+  ctx.setLineDash([]);
 
-  // rotating bar (like a polarizing filter)
-  ctx.rotate(d.angle);
-  ctx.fillStyle = 'rgba(255, 210, 122, 0.85)';
-  ctx.fillRect(-d.radius, -4, d.radius * 2, 8);
-  ctx.fillStyle = '#fff';
+  // light beam (brighter when the filter is well aligned)
+  const beamBottom = 345;
+  const bright = 0.06 + p.align * 0.30;
+  const bg = ctx.createLinearGradient(0, p.y, 0, beamBottom);
+  bg.addColorStop(0, `rgba(255, 244, 210, ${bright + 0.1})`);
+  bg.addColorStop(1, `rgba(255, 244, 210, ${bright * 0.4})`);
+  ctx.fillStyle = bg;
   ctx.beginPath();
-  ctx.arc(d.radius, 0, 7, 0, Math.PI * 2);
+  ctx.moveTo(p.x - 24, p.y + 22);
+  ctx.lineTo(p.x + 24, p.y + 22);
+  ctx.lineTo(p.x + 78, beamBottom);
+  ctx.lineTo(p.x - 78, beamBottom);
+  ctx.closePath();
   ctx.fill();
 
+  // lamp housing
+  ctx.fillStyle = '#2a1d16';
+  ctx.fillRect(p.x - 34, p.y - 62, 68, 26);
+  ctx.fillStyle = '#4a3326';
+  ctx.fillRect(p.x - 34, p.y - 62, 68, 4);
+  ctx.fillStyle = `rgba(255, 230, 160, ${0.6 + p.align * 0.4})`;
+  ctx.fillRect(p.x - 22, p.y - 40, 44, 5);
+
+  // fixed polarizer plate (does not rotate)
+  ctx.fillStyle = '#6b5a4c';
+  ctx.fillRect(p.x - 30, p.y - 32, 60, 6);
+
+  // outer ring of the cross-filter
+  ctx.fillStyle = '#3a2a20';
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, p.r + 8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = isSel ? '#ffd27a' : (hover ? '#ffb066' : '#7a5a42');
+  ctx.lineWidth = isSel ? 4 : 3;
+  ctx.stroke();
+
+  // glass disc with polarization lines (rotates with the filter)
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.beginPath();
+  ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.fillStyle = `rgba(150, 200, 255, ${0.18 + p.align * 0.25})`;
+  ctx.fillRect(-p.r, -p.r, p.r * 2, p.r * 2);
+
+  ctx.rotate(p.angle);
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.lineWidth = 1.5;
+  for (let y = -p.r; y <= p.r; y += 7) {
+    ctx.beginPath();
+    ctx.moveTo(-p.r, y);
+    ctx.lineTo(p.r, y);
+    ctx.stroke();
+  }
   ctx.restore();
 
-  // angle readout in degrees (0 to 180, filters are symmetric)
-  let deg = (d.angle * 180 / Math.PI) % 180;
-  if (deg < 0) deg += 180;
-  ctx.fillStyle = '#ffb066';
-  ctx.font = '14px monospace';
+  // handle knobs so the rotation is easy to see
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.angle);
+  ctx.fillStyle = isSel ? '#ffd27a' : '#c98a4b';
+  ctx.beginPath();
+  ctx.arc(p.r + 4, 0, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(-p.r - 4, 0, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // label and alignment meter
+  const deg = (p.angle * 180 / Math.PI) % 180;
   ctx.textAlign = 'center';
-  ctx.fillText('Angle: ' + deg.toFixed(0) + '°', d.x, d.y + d.radius + 28);
-  ctx.fillText('A/D, wheel, or drag the dial', d.x, d.y + d.radius + 48);
+  ctx.font = '13px monospace';
+  ctx.fillStyle = isSel ? '#ffd27a' : '#c9a07a';
+  ctx.fillText('#' + p.id + '  ' + deg.toFixed(0) + '\u00B0', p.x, p.y + p.r + 28);
+
+  const mw = 70;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(p.x - mw / 2, p.y + p.r + 35, mw, 6);
+  ctx.fillStyle = p.align > 0.9 ? '#7dff9a' : '#ff9a3c';
+  ctx.fillRect(p.x - mw / 2, p.y + p.r + 35, mw * p.align, 6);
   ctx.textAlign = 'left';
+}
+
+function drawPolariscopes() {
+  for (let i = 0; i < polariscopes.length; i++) drawPolariscope(polariscopes[i], i);
 }
 
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
 
-  updateTestDial(dt);
+  updatePolariscopes(dt);
 
   if (Math.random() < dt * 6) spawnBubble();
 
@@ -252,18 +382,7 @@ function drawCeiling() {
     ctx.fillStyle = 'rgba(255,140,50,0.12)';
     ctx.fillRect(x + 34, LAYOUT.ceilingY, 6, LAYOUT.floorY - LAYOUT.ceilingY);
   }
-
-  // hanging chains
-  ctx.strokeStyle = '#4a3a30';
-  ctx.lineWidth = 3;
-  for (const x of [300, 480, 660]) {
-    ctx.beginPath();
-    ctx.setLineDash([6, 4]);
-    ctx.moveTo(x, LAYOUT.ceilingY);
-    ctx.lineTo(x, LAYOUT.ceilingY + 60);
-    ctx.stroke();
-  }
-  ctx.setLineDash([]);
+  // (hanging chains now belong to each polariscope)
 }
 
 function drawFloor() {
@@ -330,12 +449,15 @@ function draw() {
   drawCeiling();
   drawFloor();
   drawSlagPool();
-  drawTestDial();
+  drawPolariscopes();
 
   // temporary debug text (removed in Phase 7 when the HUD arrives)
   ctx.fillStyle = '#ffb066';
   ctx.font = '16px monospace';
   ctx.fillText('Crucible Polariscope  |  Time: ' + game.time.toFixed(1) + 's', 60, 28);
+
+  ctx.font = '13px monospace';
+  ctx.fillText('Click/drag a filter, or 1-3 / Tab / Q / E to select, A/D or wheel to rotate', 60, 520);
 }
 
 // ---------- Loop ----------
