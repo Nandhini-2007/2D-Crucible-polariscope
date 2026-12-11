@@ -1,0 +1,14 @@
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #14100d;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+canvas {
+  background: #2a1e17;
+  max-width: 100%;
+  max-height: 100%;
+  border: 2px solid #ff7a1a;
+}
