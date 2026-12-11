@@ -16,6 +16,65 @@ const LAYOUT = {
   pool: { x: 110, y: 438, w: 740, h: 52 }
 };
 
+// ---------- Input ----------
+const input = {
+  keys: {},          // currently held keys
+  pressed: {},       // keys pressed this frame only
+  mouse: { x: 0, y: 0, down: false, clicked: false },
+  wheel: 0           // wheel delta this frame
+};
+
+window.addEventListener('keydown', e => {
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(e.code)) {
+    e.preventDefault();
+  }
+  if (!input.keys[e.code]) input.pressed[e.code] = true;
+  input.keys[e.code] = true;
+});
+
+window.addEventListener('keyup', e => {
+  input.keys[e.code] = false;
+});
+
+// convert screen mouse position to canvas coordinates (works when canvas is scaled)
+function updateMouse(e) {
+  const r = canvas.getBoundingClientRect();
+  input.mouse.x = (e.clientX - r.left) * (canvas.width / r.width);
+  input.mouse.y = (e.clientY - r.top) * (canvas.height / r.height);
+}
+
+canvas.addEventListener('mousemove', updateMouse);
+canvas.addEventListener('mousedown', e => {
+  updateMouse(e);
+  input.mouse.down = true;
+  input.mouse.clicked = true;
+});
+window.addEventListener('mouseup', () => { input.mouse.down = false; });
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  input.wheel += Math.sign(e.deltaY);
+}, { passive: false });
+
+// call once at the END of every update to clear one-frame flags
+function endInputFrame() {
+  input.pressed = {};
+  input.mouse.clicked = false;
+  input.wheel = 0;
+}
+
+// helpers
+function isHeld(...codes) { return codes.some(c => input.keys[c]); }
+function wasPressed(...codes) { return codes.some(c => input.pressed[c]); }
+
+// shortest signed difference between two angles (radians)
+function angleDiff(a, b) {
+  let d = (a - b) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
 // ---------- Pre-rendered brick wall (drawn once for speed) ----------
 const wallCanvas = document.createElement('canvas');
 wallCanvas.width = game.width;
@@ -69,9 +128,85 @@ function spawnBubble() {
   });
 }
 
+// ---------- Test dial (temporary, replaced by real filters in Phase 4) ----------
+const testDial = {
+  x: 480,
+  y: 250,
+  radius: 60,
+  angle: 0,
+  speed: 2.6,        // radians per second (keyboard)
+  dragging: false
+};
+let dragStartAngle = 0;
+let dragStartDial = 0;
+
+function updateTestDial(dt) {
+  const d = testDial;
+
+  // keyboard: A / D or Left / Right
+  if (isHeld('KeyA', 'ArrowLeft')) d.angle -= d.speed * dt;
+  if (isHeld('KeyD', 'ArrowRight')) d.angle += d.speed * dt;
+
+  // mouse wheel
+  d.angle += input.wheel * 0.15;
+
+  // mouse drag: click on the dial, then rotate around its center
+  const mx = input.mouse.x - d.x;
+  const my = input.mouse.y - d.y;
+  const dist = Math.hypot(mx, my);
+
+  if (input.mouse.clicked && dist <= d.radius + 10) {
+    d.dragging = true;
+    dragStartAngle = Math.atan2(my, mx);
+    dragStartDial = d.angle;
+  }
+  if (!input.mouse.down) d.dragging = false;
+
+  if (d.dragging) {
+    const current = Math.atan2(my, mx);
+    d.angle = dragStartDial + angleDiff(current, dragStartAngle);
+  }
+}
+
+function drawTestDial() {
+  const d = testDial;
+  ctx.save();
+  ctx.translate(d.x, d.y);
+
+  // outer ring
+  ctx.strokeStyle = d.dragging ? '#ffd27a' : '#ff9a3c';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(0, 0, d.radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // rotating bar (like a polarizing filter)
+  ctx.rotate(d.angle);
+  ctx.fillStyle = 'rgba(255, 210, 122, 0.85)';
+  ctx.fillRect(-d.radius, -4, d.radius * 2, 8);
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(d.radius, 0, 7, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  // angle readout in degrees (0 to 180, filters are symmetric)
+  let deg = (d.angle * 180 / Math.PI) % 180;
+  if (deg < 0) deg += 180;
+  ctx.fillStyle = '#ffb066';
+  ctx.font = '14px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('Angle: ' + deg.toFixed(0) + '°', d.x, d.y + d.radius + 28);
+  ctx.fillText('A/D, wheel, or drag the dial', d.x, d.y + d.radius + 48);
+  ctx.textAlign = 'left';
+}
+
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
+
+  updateTestDial(dt);
 
   if (Math.random() < dt * 6) spawnBubble();
 
@@ -81,6 +216,8 @@ function update(dt) {
     b.life -= dt * 0.7;
     if (b.life <= 0 || b.y < LAYOUT.pool.y) bubbles.splice(i, 1);
   }
+
+  endInputFrame();   // must stay LAST in update
 }
 
 // ---------- Draw helpers ----------
@@ -193,6 +330,7 @@ function draw() {
   drawCeiling();
   drawFloor();
   drawSlagPool();
+  drawTestDial();
 
   // temporary debug text (removed in Phase 7 when the HUD arrives)
   ctx.fillStyle = '#ffb066';
