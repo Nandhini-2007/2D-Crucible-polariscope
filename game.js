@@ -6,7 +6,10 @@ const game = {
   level: 1,
   time: 0,
   width: canvas.width,
-  height: canvas.height
+  height: canvas.height,
+  bridgesDone: 0,
+  bridgesTotal: 0,
+  complete: false     // true when every bridge is highlighted
 };
 
 // ---------- Layout (reused by later phases) ----------
@@ -17,6 +20,13 @@ const LAYOUT = {
   bridgeY: 348,        // top of every bridge deck
   bridgeH: 26,
   bridgeW: 170
+};
+
+// ---------- Highlight tuning (levels will override these later) ----------
+const CONFIG = {
+  zone: 0.93,          // align value needed to count as "in the zone" (~15 deg tolerance)
+  holdTime: 1.2,       // seconds to hold the angle to finish a bridge
+  drainTime: 2.4       // seconds for progress to fall back to zero when you drift away
 };
 
 // ---------- Input ----------
@@ -156,6 +166,7 @@ function makePolariscope(x, y, targetDeg) {
     angle: 0,                       // current filter rotation (radians)
     target: targetDeg * Math.PI / 180,
     align: 0,                       // 0 = useless angle, 1 = perfect angle
+    inZone: false,                  // true while align is above CONFIG.zone
     dragging: false,
     dragStartAngle: 0,
     dragStartFilter: 0
@@ -237,6 +248,7 @@ function updatePolariscopes(dt) {
   for (const p of polariscopes) {
     p.angle = ((p.angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     p.align = computeAlign(p);
+    p.inZone = p.align >= CONFIG.zone;
   }
 }
 
@@ -281,12 +293,13 @@ function drawPolariscope(p, index) {
   ctx.fillStyle = '#6b5a4c';
   ctx.fillRect(p.x - 30, p.y - 32, 60, 6);
 
-  // outer ring of the cross-filter
+  // outer ring of the cross-filter (turns green inside the zone)
   ctx.fillStyle = '#3a2a20';
   ctx.beginPath();
   ctx.arc(p.x, p.y, p.r + 8, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = isSel ? '#ffd27a' : (hover ? '#ffb066' : '#7a5a42');
+  if (p.inZone) ctx.strokeStyle = '#7dff9a';
+  else ctx.strokeStyle = isSel ? '#ffd27a' : (hover ? '#ffb066' : '#7a5a42');
   ctx.lineWidth = isSel ? 4 : 3;
   ctx.stroke();
 
@@ -323,7 +336,7 @@ function drawPolariscope(p, index) {
   ctx.fill();
   ctx.restore();
 
-  // label and alignment meter
+  // label and alignment meter (white tick marks the zone threshold)
   const deg = (p.angle * 180 / Math.PI) % 180;
   ctx.textAlign = 'center';
   ctx.font = '13px monospace';
@@ -331,10 +344,14 @@ function drawPolariscope(p, index) {
   ctx.fillText('#' + p.id + '  ' + deg.toFixed(0) + '\u00B0', p.x, p.y + p.r + 28);
 
   const mw = 70;
+  const mx = p.x - mw / 2;
+  const my = p.y + p.r + 35;
   ctx.fillStyle = 'rgba(0,0,0,0.5)';
-  ctx.fillRect(p.x - mw / 2, p.y + p.r + 35, mw, 6);
-  ctx.fillStyle = p.align > 0.9 ? '#7dff9a' : '#ff9a3c';
-  ctx.fillRect(p.x - mw / 2, p.y + p.r + 35, mw * p.align, 6);
+  ctx.fillRect(mx, my, mw, 6);
+  ctx.fillStyle = p.inZone ? '#7dff9a' : '#ff9a3c';
+  ctx.fillRect(mx, my, mw * p.align, 6);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(mx + mw * CONFIG.zone - 1, my - 2, 2, 10);
   ctx.textAlign = 'left';
 }
 
@@ -343,10 +360,6 @@ function drawPolariscopes() {
 }
 
 // ---------- Transparent bridges + stress lines ----------
-// Each bridge sits under one polariscope (source). Its stress lines are
-// stored as point lists relative to the bridge's top-left corner.
-// "reveal" (0..1) says how visible the lines are. For now it simply follows
-// the polariscope's align value. Phase 6 replaces this with real highlight logic.
 const bridges = [];
 
 function buildStressLines(w, h, seed) {
@@ -399,7 +412,10 @@ function makeBridge(sourceIndex, seed) {
     y: LAYOUT.bridgeY,
     w, h,
     lines: buildStressLines(w, h, seed),
-    reveal: 0
+    reveal: 0,         // how visible the lines look (0..1)
+    progress: 0,       // hold progress toward highlighting (0..1)
+    done: false,       // true once fully highlighted (stays highlighted)
+    flash: 0           // short white flash when a bridge completes
   };
 }
 
@@ -408,15 +424,42 @@ function setupBridges() {
   for (let i = 0; i < polariscopes.length; i++) {
     bridges.push(makeBridge(i, 1000 + i * 77));
   }
+  game.bridgesTotal = bridges.length;
+  game.bridgesDone = 0;
+  game.complete = false;
 }
 setupBridges();
 
+// ---------- Highlight logic ----------
+// Hold the filter inside the zone to fill progress. Drift out and progress
+// drains. When progress reaches 1 the bridge is permanently highlighted.
 function updateBridges(dt) {
+  let done = 0;
+
   for (const b of bridges) {
-    const target = polariscopes[b.source].align;
-    // smooth follow so the lines fade in and out instead of snapping
+    const p = polariscopes[b.source];
+
+    if (!b.done) {
+      if (p.inZone) b.progress += dt / CONFIG.holdTime;
+      else b.progress -= dt / CONFIG.drainTime;
+      b.progress = Math.max(0, Math.min(1, b.progress));
+
+      if (b.progress >= 1) {
+        b.done = true;
+        b.flash = 1;
+      }
+    }
+
+    // visual reveal: follows the angle, boosted by progress, locked on when done
+    const target = b.done ? 1 : Math.min(1, p.align * 0.75 + b.progress * 0.25);
     b.reveal += (target - b.reveal) * Math.min(1, dt * 6);
+
+    b.flash = Math.max(0, b.flash - dt * 2.5);
+    if (b.done) done++;
   }
+
+  game.bridgesDone = done;
+  game.complete = done === bridges.length && bridges.length > 0;
 }
 
 function drawBridge(b) {
@@ -457,7 +500,7 @@ function drawBridge(b) {
   lg.addColorStop(0.66, `hsl(${(hue + 160) % 360}, 100%, 62%)`);
   lg.addColorStop(1, `hsl(${(hue + 240) % 360}, 100%, 62%)`);
   ctx.strokeStyle = lg;
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = b.done ? 2.2 : 1.6;
   ctx.lineJoin = 'round';
 
   // faint ghost lines are always there, bright lines depend on reveal
@@ -471,9 +514,15 @@ function drawBridge(b) {
   ctx.globalAlpha = 1;
   ctx.restore();
 
-  // glass edges and highlight
-  ctx.strokeStyle = 'rgba(220, 240, 255, 0.55)';
-  ctx.lineWidth = 2;
+  // completion flash
+  if (b.flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${b.flash * 0.6})`;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+  }
+
+  // glass edges and highlight (green when done)
+  ctx.strokeStyle = b.done ? '#7dff9a' : 'rgba(220, 240, 255, 0.55)';
+  ctx.lineWidth = b.done ? 3 : 2;
   ctx.strokeRect(b.x, b.y, b.w, b.h);
   ctx.fillStyle = 'rgba(255,255,255,0.25)';
   ctx.fillRect(b.x + 3, b.y + 2, b.w - 6, 2);
@@ -490,11 +539,25 @@ function drawBridge(b) {
     ctx.fill();
   }
 
-  // temporary readout (replaced by the HUD in Phase 7)
-  ctx.fillStyle = '#c9a07a';
+  // status text and hold-progress bar under the bridge
+  const p = polariscopes[b.source];
+  let label, color;
+  if (b.done) { label = 'Bridge ' + b.id + ': HIGHLIGHTED'; color = '#7dff9a'; }
+  else if (p.inZone) { label = 'Bridge ' + b.id + ': HOLD...'; color = '#ffd27a'; }
+  else { label = 'Bridge ' + b.id + ': find the angle'; color = '#c9a07a'; }
+
+  ctx.fillStyle = color;
   ctx.font = '12px monospace';
   ctx.textAlign = 'center';
-  ctx.fillText('Bridge ' + b.id + ': ' + Math.round(b.reveal * 100) + '%', b.x + b.w / 2, b.y + b.h + 20);
+  ctx.fillText(label, b.x + b.w / 2, b.y + b.h + 20);
+
+  const bw = 110;
+  const bx = b.x + b.w / 2 - bw / 2;
+  const by = b.y + b.h + 27;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(bx, by, bw, 6);
+  ctx.fillStyle = b.done ? '#7dff9a' : '#ffd27a';
+  ctx.fillRect(bx, by, bw * b.progress, 6);
   ctx.textAlign = 'left';
 }
 
@@ -626,10 +689,22 @@ function draw() {
   // temporary debug text (removed in Phase 7 when the HUD arrives)
   ctx.fillStyle = '#ffb066';
   ctx.font = '16px monospace';
-  ctx.fillText('Crucible Polariscope  |  Time: ' + game.time.toFixed(1) + 's', 60, 28);
+  ctx.fillText('Crucible Polariscope  |  Highlighted: ' + game.bridgesDone + '/' + game.bridgesTotal +
+               '  |  Time: ' + game.time.toFixed(1) + 's', 60, 28);
 
   ctx.font = '13px monospace';
   ctx.fillText('Click/drag a filter, or 1-3 / Tab / Q / E to select, A/D or wheel to rotate', 60, 520);
+
+  // temporary win banner (real win screen arrives in Phase 8)
+  if (game.complete) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(250, 255, 460, 50);
+    ctx.fillStyle = '#7dff9a';
+    ctx.font = '22px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('ALL BRIDGES HIGHLIGHTED!', 480, 288);
+    ctx.textAlign = 'left';
+  }
 }
 
 // ---------- Loop ----------
