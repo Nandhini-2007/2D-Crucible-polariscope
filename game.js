@@ -13,7 +13,10 @@ const game = {
 const LAYOUT = {
   ceilingY: 36,
   floorY: 490,
-  pool: { x: 110, y: 438, w: 740, h: 52 }
+  pool: { x: 110, y: 438, w: 740, h: 52 },
+  bridgeY: 348,        // top of every bridge deck
+  bridgeH: 26,
+  bridgeW: 170
 };
 
 // ---------- Input ----------
@@ -75,6 +78,17 @@ function angleDiff(a, b) {
   return d;
 }
 
+// small seeded random generator so each bridge always gets the same stress pattern
+function seededRandom(seed) {
+  return function () {
+    seed |= 0;
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 // ---------- Pre-rendered brick wall (drawn once for speed) ----------
 const wallCanvas = document.createElement('canvas');
 wallCanvas.width = game.width;
@@ -129,10 +143,6 @@ function spawnBubble() {
 }
 
 // ---------- Polariscopes (cross-filter mechanisms) ----------
-// Each polariscope hangs from the ceiling: lamp -> fixed polarizer -> rotating
-// cross-filter (analyzer) -> beam shining down onto the bridge area.
-// "target" is the filter angle (radians, symmetric every 180 deg) that makes
-// the stress lines clearest. Phase 5 and 6 will use "align" to reveal them.
 const FILTER_RADIUS = 38;
 const FILTER_SPEED = 2.4;          // radians per second (keyboard)
 
@@ -245,7 +255,7 @@ function drawPolariscope(p, index) {
   ctx.setLineDash([]);
 
   // light beam (brighter when the filter is well aligned)
-  const beamBottom = 345;
+  const beamBottom = LAYOUT.bridgeY - 3;
   const bright = 0.06 + p.align * 0.30;
   const bg = ctx.createLinearGradient(0, p.y, 0, beamBottom);
   bg.addColorStop(0, `rgba(255, 244, 210, ${bright + 0.1})`);
@@ -332,11 +342,172 @@ function drawPolariscopes() {
   for (let i = 0; i < polariscopes.length; i++) drawPolariscope(polariscopes[i], i);
 }
 
+// ---------- Transparent bridges + stress lines ----------
+// Each bridge sits under one polariscope (source). Its stress lines are
+// stored as point lists relative to the bridge's top-left corner.
+// "reveal" (0..1) says how visible the lines are. For now it simply follows
+// the polariscope's align value. Phase 6 replaces this with real highlight logic.
+const bridges = [];
+
+function buildStressLines(w, h, seed) {
+  const rnd = seededRandom(seed);
+  const lines = [];
+
+  // long lines running along the span, bending toward the middle
+  const count = 7;
+  for (let k = 0; k < count; k++) {
+    const baseY = 4 + k * (h - 8) / (count - 1);
+    const amp = 1.5 + rnd() * 2.5;
+    const freq = 0.03 + rnd() * 0.04;
+    const phase = rnd() * Math.PI * 2;
+    const side = (k - (count - 1) / 2) / ((count - 1) / 2);   // -1 .. 1
+    const pts = [];
+    for (let x = 0; x <= w; x += 6) {
+      const bump = Math.exp(-Math.pow((x - w / 2) / (w * 0.2), 2)) * 5 * side;
+      let y = baseY + Math.sin(x * freq + phase) * amp + bump;
+      y = Math.max(2, Math.min(h - 2, y));
+      pts.push({ x, y });
+    }
+    lines.push(pts);
+  }
+
+  // short diagonal lines in both corners where bridges crack first
+  for (const end of [0, 1]) {
+    for (let j = 0; j < 2; j++) {
+      const pts = [];
+      const off = j * 9;
+      for (let t = 0; t <= 1.001; t += 0.1) {
+        const dx = 6 + off + t * 30;
+        const x = end === 0 ? dx : w - dx;
+        const y = (h - 3) - t * (h - 6) + Math.sin(t * Math.PI) * 3;
+        pts.push({ x, y });
+      }
+      lines.push(pts);
+    }
+  }
+  return lines;
+}
+
+function makeBridge(sourceIndex, seed) {
+  const src = polariscopes[sourceIndex];
+  const w = LAYOUT.bridgeW;
+  const h = LAYOUT.bridgeH;
+  return {
+    id: sourceIndex + 1,
+    source: sourceIndex,
+    x: src.x - w / 2,
+    y: LAYOUT.bridgeY,
+    w, h,
+    lines: buildStressLines(w, h, seed),
+    reveal: 0
+  };
+}
+
+function setupBridges() {
+  bridges.length = 0;
+  for (let i = 0; i < polariscopes.length; i++) {
+    bridges.push(makeBridge(i, 1000 + i * 77));
+  }
+}
+setupBridges();
+
+function updateBridges(dt) {
+  for (const b of bridges) {
+    const target = polariscopes[b.source].align;
+    // smooth follow so the lines fade in and out instead of snapping
+    b.reveal += (target - b.reveal) * Math.min(1, dt * 6);
+  }
+}
+
+function drawBridge(b) {
+  const poolTop = LAYOUT.pool.y - 8;     // top of the stone basin
+
+  // steel supports under both ends
+  ctx.fillStyle = '#2d2019';
+  ctx.fillRect(b.x + 4, b.y + b.h, 14, poolTop - (b.y + b.h));
+  ctx.fillRect(b.x + b.w - 18, b.y + b.h, 14, poolTop - (b.y + b.h));
+  ctx.fillStyle = 'rgba(255,140,50,0.15)';
+  ctx.fillRect(b.x + 14, b.y + b.h, 4, poolTop - (b.y + b.h));
+  ctx.fillRect(b.x + b.w - 8, b.y + b.h, 4, poolTop - (b.y + b.h));
+
+  // transparent glass deck
+  const g = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
+  g.addColorStop(0, 'rgba(190, 225, 255, 0.40)');
+  g.addColorStop(0.5, 'rgba(150, 200, 240, 0.22)');
+  g.addColorStop(1, 'rgba(120, 170, 220, 0.34)');
+  ctx.fillStyle = g;
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+
+  // light from the polariscope warms the glass
+  ctx.fillStyle = `rgba(255, 240, 200, ${b.reveal * 0.18})`;
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+
+  // stress lines (clipped to the deck)
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(b.x, b.y, b.w, b.h);
+  ctx.clip();
+  ctx.translate(b.x, b.y);
+
+  // photoelastic colour bands that slowly drift
+  const hue = (game.time * 40 + b.id * 60) % 360;
+  const lg = ctx.createLinearGradient(0, 0, b.w, 0);
+  lg.addColorStop(0, `hsl(${hue}, 100%, 62%)`);
+  lg.addColorStop(0.33, `hsl(${(hue + 80) % 360}, 100%, 62%)`);
+  lg.addColorStop(0.66, `hsl(${(hue + 160) % 360}, 100%, 62%)`);
+  lg.addColorStop(1, `hsl(${(hue + 240) % 360}, 100%, 62%)`);
+  ctx.strokeStyle = lg;
+  ctx.lineWidth = 1.6;
+  ctx.lineJoin = 'round';
+
+  // faint ghost lines are always there, bright lines depend on reveal
+  ctx.globalAlpha = 0.05 + b.reveal * b.reveal * 0.9;
+  for (const pts of b.lines) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // glass edges and highlight
+  ctx.strokeStyle = 'rgba(220, 240, 255, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillRect(b.x + 3, b.y + 2, b.w - 6, 2);
+
+  // end caps with rivets
+  ctx.fillStyle = '#4a3326';
+  ctx.fillRect(b.x - 4, b.y - 2, 8, b.h + 4);
+  ctx.fillRect(b.x + b.w - 4, b.y - 2, 8, b.h + 4);
+  ctx.fillStyle = '#b98a5a';
+  for (const cx of [b.x, b.x + b.w]) {
+    ctx.beginPath();
+    ctx.arc(cx, b.y + 5, 1.6, 0, Math.PI * 2);
+    ctx.arc(cx, b.y + b.h - 5, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // temporary readout (replaced by the HUD in Phase 7)
+  ctx.fillStyle = '#c9a07a';
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('Bridge ' + b.id + ': ' + Math.round(b.reveal * 100) + '%', b.x + b.w / 2, b.y + b.h + 20);
+  ctx.textAlign = 'left';
+}
+
+function drawBridges() {
+  for (const b of bridges) drawBridge(b);
+}
+
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
 
   updatePolariscopes(dt);
+  updateBridges(dt);
 
   if (Math.random() < dt * 6) spawnBubble();
 
@@ -382,7 +553,7 @@ function drawCeiling() {
     ctx.fillStyle = 'rgba(255,140,50,0.12)';
     ctx.fillRect(x + 34, LAYOUT.ceilingY, 6, LAYOUT.floorY - LAYOUT.ceilingY);
   }
-  // (hanging chains now belong to each polariscope)
+  // (hanging chains belong to each polariscope)
 }
 
 function drawFloor() {
@@ -449,6 +620,7 @@ function draw() {
   drawCeiling();
   drawFloor();
   drawSlagPool();
+  drawBridges();
   drawPolariscopes();
 
   // temporary debug text (removed in Phase 7 when the HUD arrives)
