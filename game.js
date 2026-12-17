@@ -2,9 +2,10 @@ const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 
 const game = {
-  state: 'menu',      // menu | playing | win | lose  (win and lose screens arrive in Phase 9)
+  state: 'menu',      // menu | playing | win | lose
   level: 1,
   time: 0,            // total running time (used for animation)
+  stateTime: 0,       // seconds spent in the current win / lose screen
   width: canvas.width,
   height: canvas.height,
   bridgesDone: 0,
@@ -13,6 +14,8 @@ const game = {
   timeLimit: 90,      // seconds allowed for this level
   timeLeft: 90,       // countdown shown in the HUD
   timeUp: false,      // true when the countdown reaches zero
+  endDelay: 0,        // short pause before the win / lose screen appears
+  stars: 0,           // 1 to 3, set when the level is won
   toast: { text: '', life: 0 }
 };
 
@@ -83,6 +86,12 @@ function endInputFrame() {
 // helpers
 function isHeld(...codes) { return codes.some(c => input.keys[c]); }
 function wasPressed(...codes) { return codes.some(c => input.pressed[c]); }
+
+// is the mouse inside a {x, y, w, h} rectangle?
+function overRect(r) {
+  const m = input.mouse;
+  return m.x >= r.x && m.x <= r.x + r.w && m.y >= r.y && m.y <= r.y + r.h;
+}
 
 // shortest signed difference between two angles (radians)
 function angleDiff(a, b) {
@@ -685,11 +694,51 @@ function drawHUD() {
   }
 }
 
+// ---------- Shared UI helpers ----------
+function drawButton(r, label, hover, color) {
+  ctx.fillStyle = hover ? color.hover : color.base;
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.strokeStyle = '#ffd27a';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+  ctx.fillStyle = '#1a0f08';
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + 7);
+  ctx.textAlign = 'left';
+}
+
+function drawStar(cx, cy, radius, filled) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const r = i % 2 === 0 ? radius : radius * 0.45;
+    const a = -Math.PI / 2 + (i * Math.PI) / 5;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = filled ? '#ffd27a' : 'rgba(255,255,255,0.12)';
+  ctx.fill();
+  ctx.strokeStyle = filled ? '#fff0b0' : '#6a5040';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+const BTN_ORANGE = { base: '#c8641a', hover: '#ff9a3c' };
+const BTN_GREEN = { base: '#3c9a52', hover: '#6bdc82' };
+
 // ---------- Game states ----------
 // menu    -> title screen, waits for Start
 // playing -> the level runs (timer, filters, bridges)
-// win / lose are added in Phase 9
+// win     -> every bridge highlighted
+// lose    -> timer ran out
 const startButton = { x: 380, y: 330, w: 200, h: 54 };
+const endButtons = {
+  retry: { x: 250, y: 335, w: 220, h: 46 },
+  menu:  { x: 490, y: 335, w: 220, h: 46 }
+};
 
 // put the current level back to its starting condition
 function resetLevel() {
@@ -698,31 +747,38 @@ function resetLevel() {
   game.timeLeft = game.timeLimit;
   game.timeUp = false;
   game.complete = false;
+  game.endDelay = 0;
+  game.stars = 0;
   game.toast.life = 0;
 }
 
 function startGame() {
   resetLevel();
   game.state = 'playing';
+  canvas.style.cursor = 'default';
 }
 
 function goToMenu() {
   game.state = 'menu';
   resetLevel();
+  canvas.style.cursor = 'default';
 }
 
-function mouseOverStart() {
-  const b = startButton;
-  const m = input.mouse;
-  return m.x >= b.x && m.x <= b.x + b.w && m.y >= b.y && m.y <= b.y + b.h;
+// switch to the win or lose screen
+function endGame(won) {
+  game.state = won ? 'win' : 'lose';
+  game.stateTime = 0;
+  if (won) {
+    const ratio = game.timeLeft / game.timeLimit;
+    game.stars = ratio >= 0.5 ? 3 : (ratio >= 0.25 ? 2 : 1);
+  }
 }
 
 function updateMenu(dt) {
-  const over = mouseOverStart();
+  const over = overRect(startButton);
   canvas.style.cursor = over ? 'pointer' : 'default';
 
   if ((input.mouse.clicked && over) || wasPressed('Enter', 'Space')) {
-    canvas.style.cursor = 'default';
     startGame();
   }
 }
@@ -735,6 +791,29 @@ function updatePlaying(dt) {
   updatePolariscopes(dt);
   updateBridges(dt);
   updateHUD(dt);
+
+  // short pause so the last flash or the final tick is visible, then switch screens
+  if (game.complete || game.timeUp) {
+    game.endDelay += dt;
+    if (game.endDelay >= (game.complete ? 1.3 : 0.8)) endGame(game.complete);
+  }
+}
+
+// win and lose share the same controls
+function updateEnd(dt) {
+  game.stateTime += dt;
+
+  const over = overRect(endButtons.retry) || overRect(endButtons.menu);
+  canvas.style.cursor = over && game.stateTime > 0.4 ? 'pointer' : 'default';
+
+  // ignore input briefly so a stray key or click does not skip the screen
+  if (game.stateTime < 0.4) return;
+
+  if ((input.mouse.clicked && overRect(endButtons.retry)) || wasPressed('KeyR', 'Enter', 'Space')) {
+    startGame();
+  } else if ((input.mouse.clicked && overRect(endButtons.menu)) || wasPressed('Escape', 'KeyM')) {
+    goToMenu();
+  }
 }
 
 function drawMenu() {
@@ -775,16 +854,7 @@ function drawMenu() {
   ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: 1-3, Tab, Q, E', W / 2, 300);
 
   // start button
-  const b = startButton;
-  const over = mouseOverStart();
-  ctx.fillStyle = over ? '#ff9a3c' : '#c8641a';
-  ctx.fillRect(b.x, b.y, b.w, b.h);
-  ctx.strokeStyle = '#ffd27a';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(b.x, b.y, b.w, b.h);
-  ctx.fillStyle = '#1a0f08';
-  ctx.font = 'bold 24px monospace';
-  ctx.fillText('START', b.x + b.w / 2, b.y + 35);
+  drawButton(startButton, 'START', overRect(startButton), BTN_ORANGE);
 
   // blinking prompt
   if (Math.floor(game.time * 1.6) % 2 === 0) {
@@ -796,12 +866,85 @@ function drawMenu() {
   ctx.textAlign = 'left';
 }
 
+// win / lose overlay panel
+function drawEndScreen() {
+  const W = game.width;
+  const won = game.state === 'win';
+  const a = Math.min(1, game.stateTime * 3);          // fade-in
+
+  // coloured tint over the scene
+  ctx.fillStyle = won ? `rgba(10, 40, 20, ${0.6 * a})` : `rgba(50, 8, 4, ${0.65 * a})`;
+  ctx.fillRect(0, 0, W, game.height);
+
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(0, (1 - a) * -24);
+
+  // panel
+  const px = 220, py = 120, pw = 520, ph = 290;
+  ctx.fillStyle = 'rgba(16, 9, 6, 0.94)';
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeStyle = won ? '#7dff9a' : '#ff6a5a';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(px, py, pw, ph);
+
+  ctx.textAlign = 'center';
+
+  // heading
+  ctx.shadowColor = won ? '#7dff9a' : '#ff4a3a';
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = won ? '#7dff9a' : '#ff6a5a';
+  ctx.font = 'bold 36px monospace';
+  ctx.fillText(won ? 'STAGE CLEARED' : 'SLAG COOLED', W / 2, py + 52);
+  ctx.shadowBlur = 0;
+
+  if (won) {
+    // stars appear one after another
+    for (let i = 0; i < 3; i++) {
+      const shown = game.stateTime > 0.3 + i * 0.3;
+      const filled = shown && i < game.stars;
+      drawStar(W / 2 + (i - 1) * 62, py + 110, 24, filled);
+    }
+
+    const used = game.timeLimit - game.timeLeft;
+    ctx.fillStyle = '#e8c9a0';
+    ctx.font = '16px monospace';
+    ctx.fillText('Time used: ' + used.toFixed(1) + 's   |   Time left: ' + game.timeLeft.toFixed(1) + 's', W / 2, py + 175);
+    ctx.fillStyle = '#c9a07a';
+    ctx.font = '14px monospace';
+    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 205);
+  } else {
+    ctx.fillStyle = '#e8c9a0';
+    ctx.font = '16px monospace';
+    ctx.fillText("Time ran out before every bridge was checked.", W / 2, py + 105);
+    ctx.fillStyle = '#c9a07a';
+    ctx.font = '14px monospace';
+    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 140);
+    ctx.fillStyle = '#8a6a50';
+    ctx.fillText('Tip: hold each filter in the green zone until the bar fills.', W / 2, py + 175);
+  }
+
+  // buttons
+  drawButton(endButtons.retry, won ? 'PLAY AGAIN' : 'TRY AGAIN', overRect(endButtons.retry), won ? BTN_GREEN : BTN_ORANGE);
+  drawButton(endButtons.menu, 'MENU', overRect(endButtons.menu), BTN_ORANGE);
+
+  // key hints
+  ctx.fillStyle = '#8a6a50';
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('R / Enter: ' + (won ? 'play again' : 'try again') + '     Esc / M: menu', W / 2, py + ph - 14);
+
+  ctx.textAlign = 'left';
+  ctx.restore();
+}
+
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
 
   if (game.state === 'menu') updateMenu(dt);
   else if (game.state === 'playing') updatePlaying(dt);
+  else updateEnd(dt);                       // win or lose
 
   updateBubbles(dt);
 
@@ -917,16 +1060,7 @@ function draw() {
 
   drawHUD();
 
-  // temporary end banners (real win / lose screens arrive in Phase 9)
-  if (game.complete || game.timeUp) {
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(250, 255, 460, 50);
-    ctx.font = '22px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillStyle = game.complete ? '#7dff9a' : '#ff6a5a';
-    ctx.fillText(game.complete ? 'ALL BRIDGES HIGHLIGHTED!' : "TIME'S UP!", 480, 288);
-    ctx.textAlign = 'left';
-  }
+  if (game.state === 'win' || game.state === 'lose') drawEndScreen();
 }
 
 // ---------- Loop ----------
