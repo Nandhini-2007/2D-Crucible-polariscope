@@ -2,7 +2,7 @@ const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 
 const game = {
-  state: 'playing',   // menu | playing | win | lose
+  state: 'menu',      // menu | playing | win | lose  (win and lose screens arrive in Phase 9)
   level: 1,
   time: 0,            // total running time (used for animation)
   width: canvas.width,
@@ -156,6 +156,17 @@ function spawnBubble() {
   });
 }
 
+function updateBubbles(dt) {
+  if (Math.random() < dt * 6) spawnBubble();
+
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    const b = bubbles[i];
+    b.y -= b.vy * dt;
+    b.life -= dt * 0.7;
+    if (b.life <= 0 || b.y < LAYOUT.pool.y) bubbles.splice(i, 1);
+  }
+}
+
 // ---------- Polariscopes (cross-filter mechanisms) ----------
 const FILTER_RADIUS = 38;
 const FILTER_SPEED = 2.4;          // radians per second (keyboard)
@@ -258,7 +269,7 @@ function updatePolariscopes(dt) {
 
 function drawPolariscope(p, index) {
   const isSel = index === selected;
-  const hover = polariscopeUnderMouse() === index;
+  const hover = game.state === 'playing' && polariscopeUnderMouse() === index;
 
   // support chains from the ceiling
   ctx.strokeStyle = '#4a3a30';
@@ -656,7 +667,7 @@ function drawHUD() {
   ctx.font = '12px monospace';
   ctx.fillStyle = '#8a6a50';
   ctx.textAlign = 'center';
-  ctx.fillText('Drag / wheel / A-D: rotate filter     1-3, Tab, Q, E: select filter', W / 2, game.height - 14);
+  ctx.fillText('Drag / wheel / A-D: rotate     1-3, Tab, Q, E: select     Esc: menu', W / 2, game.height - 14);
   ctx.textAlign = 'left';
 
   // toast message (bridge completed, etc.)
@@ -674,22 +685,125 @@ function drawHUD() {
   }
 }
 
+// ---------- Game states ----------
+// menu    -> title screen, waits for Start
+// playing -> the level runs (timer, filters, bridges)
+// win / lose are added in Phase 9
+const startButton = { x: 380, y: 330, w: 200, h: 54 };
+
+// put the current level back to its starting condition
+function resetLevel() {
+  setupPolariscopes();
+  setupBridges();
+  game.timeLeft = game.timeLimit;
+  game.timeUp = false;
+  game.complete = false;
+  game.toast.life = 0;
+}
+
+function startGame() {
+  resetLevel();
+  game.state = 'playing';
+}
+
+function goToMenu() {
+  game.state = 'menu';
+  resetLevel();
+}
+
+function mouseOverStart() {
+  const b = startButton;
+  const m = input.mouse;
+  return m.x >= b.x && m.x <= b.x + b.w && m.y >= b.y && m.y <= b.y + b.h;
+}
+
+function updateMenu(dt) {
+  const over = mouseOverStart();
+  canvas.style.cursor = over ? 'pointer' : 'default';
+
+  if ((input.mouse.clicked && over) || wasPressed('Enter', 'Space')) {
+    canvas.style.cursor = 'default';
+    startGame();
+  }
+}
+
+function updatePlaying(dt) {
+  if (wasPressed('Escape')) {
+    goToMenu();
+    return;
+  }
+  updatePolariscopes(dt);
+  updateBridges(dt);
+  updateHUD(dt);
+}
+
+function drawMenu() {
+  const W = game.width;
+
+  // dim the scene behind the menu
+  ctx.fillStyle = 'rgba(8, 4, 2, 0.68)';
+  ctx.fillRect(0, 0, W, game.height);
+
+  ctx.textAlign = 'center';
+
+  // title with a pulsing glow
+  const glow = 14 + Math.sin(game.time * 2.5) * 6;
+  ctx.shadowColor = '#ff7a1a';
+  ctx.shadowBlur = glow;
+  ctx.fillStyle = '#ffb066';
+  ctx.font = 'bold 46px monospace';
+  ctx.fillText('CRUCIBLE POLARISCOPE', W / 2, 120);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#c9a07a';
+  ctx.font = '16px monospace';
+  ctx.fillText('Reveal the stress lines before the slag cools', W / 2, 156);
+
+  // how to play
+  ctx.font = '14px monospace';
+  ctx.fillStyle = '#e8c9a0';
+  const lines = [
+    'Rotate each cross-filter until its meter turns green.',
+    'Hold the angle to reveal the stress lines in the bridge.',
+    'Highlight every bridge before the timer runs out.'
+  ];
+  for (let i = 0; i < lines.length; i++) {
+    ctx.fillText(lines[i], W / 2, 212 + i * 26);
+  }
+  ctx.fillStyle = '#8a6a50';
+  ctx.font = '13px monospace';
+  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: 1-3, Tab, Q, E', W / 2, 300);
+
+  // start button
+  const b = startButton;
+  const over = mouseOverStart();
+  ctx.fillStyle = over ? '#ff9a3c' : '#c8641a';
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.strokeStyle = '#ffd27a';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = '#1a0f08';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText('START', b.x + b.w / 2, b.y + 35);
+
+  // blinking prompt
+  if (Math.floor(game.time * 1.6) % 2 === 0) {
+    ctx.fillStyle = '#ffd27a';
+    ctx.font = '14px monospace';
+    ctx.fillText('or press ENTER', W / 2, 412);
+  }
+
+  ctx.textAlign = 'left';
+}
+
 // ---------- Update ----------
 function update(dt) {
   game.time += dt;
 
-  updatePolariscopes(dt);
-  updateBridges(dt);
-  updateHUD(dt);
+  if (game.state === 'menu') updateMenu(dt);
+  else if (game.state === 'playing') updatePlaying(dt);
 
-  if (Math.random() < dt * 6) spawnBubble();
-
-  for (let i = bubbles.length - 1; i >= 0; i--) {
-    const b = bubbles[i];
-    b.y -= b.vy * dt;
-    b.life -= dt * 0.7;
-    if (b.life <= 0 || b.y < LAYOUT.pool.y) bubbles.splice(i, 1);
-  }
+  updateBubbles(dt);
 
   endInputFrame();   // must stay LAST in update
 }
@@ -795,9 +909,15 @@ function draw() {
   drawSlagPool();
   drawBridges();
   drawPolariscopes();
+
+  if (game.state === 'menu') {
+    drawMenu();
+    return;
+  }
+
   drawHUD();
 
-  // temporary end banners (real win / lose screens arrive in Phase 8)
+  // temporary end banners (real win / lose screens arrive in Phase 9)
   if (game.complete || game.timeUp) {
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(250, 255, 460, 50);
