@@ -15,6 +15,7 @@ const game = {
   timeLimit: 90,      // seconds allowed for this level (set by loadLevel)
   timeLeft: 90,       // countdown shown in the HUD
   timeUp: false,      // true when the countdown reaches zero
+  timerPaused: false, // true while the tutorial is teaching the first bridge
   endDelay: 0,        // short pause before the win / lose screen appears
   stars: 0,           // 1 to 3, set when the level is won
   toast: { text: '', life: 0 }
@@ -41,12 +42,13 @@ const CONFIG = {
 // ---------- Level data ----------
 // Everything that makes a level different lives here.
 // nodes:   one polariscope + bridge pair each. x = position, target = best filter angle (degrees)
+// hints:   turns on the step-by-step tutorial
 // hazards: switches for the features built in Phases 12 to 15 (all off for now)
 const LEVELS = [
   {
     id: 1,
     name: 'Guided Start',
-    desc: '3 bridges, calm hall, generous timing',
+    desc: '3 bridges, calm hall, step-by-step hints',
     timeLimit: 90,
     zone: 0.93,
     holdTime: 1.2,
@@ -57,13 +59,13 @@ const LEVELS = [
       { x: 480, target: 110 },
       { x: 660, target: 20 }
     ],
-    hints: true,                                   // tutorial hints (Phase 11)
+    hints: true,
     hazards: { water: false, levers: false, crusts: false }
   },
   {
     id: 2,
     name: 'Foundry Floor',
-    desc: '5 bridges, tighter timing, hazards coming soon',
+    desc: '5 bridges, tighter timing, no hints',
     timeLimit: 80,
     zone: 0.95,
     holdTime: 1.5,
@@ -635,6 +637,131 @@ function drawBridges() {
   for (const b of bridges) drawBridge(b);
 }
 
+// ---------- Tutorial (Level 1 hints) ----------
+// A short chain of steps that teaches the mechanic. Each step names the filter
+// to focus on and the message to show. The timer waits until bridge 1 is done.
+const TUTORIAL_STEPS = [
+  { focus: 0, text: 'Click filter #1 and drag it, or press A / D to rotate it.' },
+  { focus: 0, text: 'Turn until the meter passes the white tick and the ring turns green.' },
+  { focus: 0, text: 'Hold the ring green until the bridge bar fills.' },
+  { focus: 1, text: 'Bridge 1 done! The timer starts now. Press 2 or Tab to pick filter #2.' },
+  { focus: 1, text: 'Rotate filter #2 into its green zone. Small, slow turns work best.' },
+  { focus: 2, text: 'Last one! Press 3 or Tab and highlight bridge #3.' }
+];
+const TUTORIAL_DONE = TUTORIAL_STEPS.length;      // step number when the tutorial is over
+
+const tutorial = { active: false, step: 0, moved: 0, prev: 0 };
+
+function resetTutorial() {
+  tutorial.active = !!game.levelData.hints;
+  tutorial.step = 0;
+  tutorial.moved = 0;
+  tutorial.prev = 0;
+  game.timerPaused = tutorial.active;
+}
+
+function updateTutorial(dt) {
+  const T = tutorial;
+  if (!T.active) return;
+
+  const p0 = polariscopes[0];
+
+  // how far has the player turned filter #1 so far?
+  T.moved += Math.abs(angleDiff(p0.angle, T.prev));
+  T.prev = p0.angle;
+
+  if (T.step === 0 && (T.moved > 0.35 || p0.inZone)) T.step = 1;
+  if (T.step === 1 && (p0.inZone || bridges[0].done)) T.step = 2;
+  if (T.step === 2 && bridges[0].done) T.step = 3;
+  if (T.step === 3 && selected === 1) T.step = 4;
+  if (T.step >= 3 && T.step <= 4 && bridges[1].done) T.step = 5;
+  if (T.step === 5 && bridges[2].done) T.step = TUTORIAL_DONE;
+  if (game.complete) T.step = TUTORIAL_DONE;
+
+  // the countdown only starts once the first bridge is finished
+  game.timerPaused = T.step < 3;
+}
+
+function tutorialVisible() {
+  return tutorial.active && tutorial.step < TUTORIAL_DONE && game.state === 'playing';
+}
+
+// pulsing ring and a turn-direction arrow on the filter the tutorial is talking about
+function drawTutorialFocus() {
+  if (!tutorialVisible()) return;
+  const p = polariscopes[TUTORIAL_STEPS[tutorial.step].focus];
+  if (!p) return;
+
+  // pulsing ring
+  const pulse = 0.5 + 0.5 * Math.sin(game.time * 5);
+  ctx.strokeStyle = `rgba(255, 210, 122, ${0.45 + pulse * 0.45})`;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, p.r + 16 + pulse * 4, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // direction arrow: shows which way to turn (only while the filter is outside its zone)
+  if (p.inZone) return;
+  if (tutorial.step === 3 || tutorial.step === 2) return;
+
+  // filters repeat every 180 deg, so work with doubled angles to find the short way round
+  const need = -angleDiff(2 * (p.angle - p.target), 0) / 2;     // radians, -90 to +90 deg
+  const dir = need >= 0 ? 1 : -1;
+  const R = p.r + 24;
+  const start = -dir * 0.7;
+  const end = dir * 0.7;
+
+  ctx.strokeStyle = '#ffd27a';
+  ctx.fillStyle = '#ffd27a';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, R, start, end, dir < 0);
+  ctx.stroke();
+
+  // arrow head at the end of the arc
+  const tx = p.x + Math.cos(end) * R;
+  const ty = p.y + Math.sin(end) * R;
+  const tanX = -Math.sin(end) * dir;
+  const tanY = Math.cos(end) * dir;
+  const norX = Math.cos(end);
+  const norY = Math.sin(end);
+  ctx.beginPath();
+  ctx.moveTo(tx + tanX * 6, ty + tanY * 6);
+  ctx.lineTo(tx - tanX * 6 + norX * 7, ty - tanY * 6 + norY * 7);
+  ctx.lineTo(tx - tanX * 6 - norX * 7, ty - tanY * 6 - norY * 7);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// hint banner under the HUD
+function drawTutorialPanel() {
+  if (!tutorialVisible()) return;
+  const W = game.width;
+  const step = TUTORIAL_STEPS[tutorial.step];
+
+  const pw = 700, ph = 44;
+  const px = W / 2 - pw / 2, py = 44;
+  ctx.fillStyle = 'rgba(20, 10, 5, 0.9)';
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeStyle = '#ffd27a';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(px, py, pw, ph);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe9c0';
+  ctx.font = '14px monospace';
+  ctx.fillText(step.text, W / 2, py + 19);
+
+  // progress dots
+  for (let i = 0; i < TUTORIAL_STEPS.length; i++) {
+    ctx.fillStyle = i < tutorial.step ? '#7dff9a' : (i === tutorial.step ? '#ffd27a' : '#5a4636');
+    ctx.beginPath();
+    ctx.arc(W / 2 + (i - (TUTORIAL_STEPS.length - 1) / 2) * 16, py + 34, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.textAlign = 'left';
+}
+
 // ---------- HUD ----------
 function showToast(text) {
   game.toast.text = text;
@@ -649,8 +776,8 @@ function formatTime(sec) {
 }
 
 function updateHUD(dt) {
-  // countdown runs only while the level is still being played
-  if (game.state === 'playing' && !game.complete && !game.timeUp) {
+  // countdown runs only while the level is being played (and not paused by the tutorial)
+  if (game.state === 'playing' && !game.complete && !game.timeUp && !game.timerPaused) {
     game.timeLeft -= dt;
     if (game.timeLeft <= 0) {
       game.timeLeft = 0;
@@ -707,13 +834,15 @@ function drawHUD() {
   ctx.fillStyle = '#ffffff';
   ctx.fillText('BRIDGES ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, cy + 1);
 
-  // timer (right): flashes red when under 15 seconds
+  // timer (right): grey while paused, flashes red when under 15 seconds
   ctx.textAlign = 'right';
   ctx.font = 'bold 18px monospace';
-  const low = game.timeLeft < 15 && !game.complete;
+  const low = game.timeLeft < 15 && !game.complete && !game.timerPaused;
   const blink = Math.floor(game.time * 4) % 2 === 0;
-  ctx.fillStyle = low ? (blink ? '#ff4a3a' : '#ffb0a0') : '#ffd27a';
-  ctx.fillText('TIME ' + formatTime(game.timeLeft), W - 16, cy);
+  if (game.timerPaused) ctx.fillStyle = '#8a6a50';
+  else if (low) ctx.fillStyle = blink ? '#ff4a3a' : '#ffb0a0';
+  else ctx.fillStyle = '#ffd27a';
+  ctx.fillText('TIME ' + formatTime(game.timeLeft) + (game.timerPaused ? ' (paused)' : ''), W - 16, cy);
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
 
@@ -725,16 +854,17 @@ function drawHUD() {
                W / 2, game.height - 14);
   ctx.textAlign = 'left';
 
-  // toast message (bridge completed, level name, etc.)
+  // toast message (bridge completed, level name, etc.); sits below the tutorial banner if shown
   if (game.toast.life > 0) {
+    const ty = tutorialVisible() ? 94 : 52;
     const a = Math.min(1, game.toast.life * 2);
     ctx.globalAlpha = a;
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(W / 2 - 150, 52, 300, 30);
+    ctx.fillRect(W / 2 - 150, ty, 300, 28);
     ctx.fillStyle = '#7dff9a';
     ctx.font = 'bold 14px monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(game.toast.text, W / 2, 72);
+    ctx.fillText(game.toast.text, W / 2, ty + 19);
     ctx.textAlign = 'left';
     ctx.globalAlpha = 1;
   }
@@ -798,6 +928,7 @@ function loadLevel(n) {
 
   setupPolariscopes();
   setupBridges();
+  resetTutorial();
 }
 
 // ---------- Game states ----------
@@ -870,6 +1001,7 @@ function updatePlaying(dt) {
   }
   updatePolariscopes(dt);
   updateBridges(dt);
+  updateTutorial(dt);
   updateHUD(dt);
 
   // short pause so the last flash or the final tick is visible, then switch screens
@@ -1154,7 +1286,9 @@ function draw() {
     return;
   }
 
+  drawTutorialFocus();
   drawHUD();
+  drawTutorialPanel();
 
   if (game.state === 'win' || game.state === 'lose') drawEndScreen();
 }
