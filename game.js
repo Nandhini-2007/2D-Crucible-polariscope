@@ -90,7 +90,8 @@ const LEVELS = [
     tips: [
       'Pull a lever (keys 1-4, Space, or click) to power its lamp.',
       'The lowest lever drowns first - light bridge 1 first!',
-      'Cooling slag hardens into a crust that blocks a bridge - chip it (click or X).',
+      'Cooling slag knocks the filter off-angle and makes it drift - re-aim fast!',
+      'Once it hardens into a crust, chip it off (click or X).',
     ],
     timeLimit: 60,
     tutorial: false,
@@ -142,6 +143,7 @@ function createBridge(d, id, rng) {
     support: d.support,
     target: d.target, tol: d.tol, hold: d.hold,
     angle: start,            // current cross-filter angle (degrees)
+    shock: 0,                // Phase 15: thermal-shock flash timer
     progress: 0,             // 0..1 highlight progress
     done: false,
     closeness: 0,            // 0..1 how near the filter is to the stress angle
@@ -295,6 +297,7 @@ function isBridgeBlocked(b) {
 
 function updateBridges(dt) {
   for (const b of bridges) {
+    if (b.shock > 0) b.shock = Math.max(0, b.shock - dt);
     const d = angDist90(b.angle, b.target);
     b.closeness = clamp(1 - d / FALLOFF, 0, 1);
     b.blocked = isBridgeBlocked(b);
@@ -392,7 +395,11 @@ function updateLevers() {
 // A patch of molten slag lands on a bridge, COOLS for a few seconds (orange),
 // then HARDENS (dark) and blocks that bridge until you chip it off.
 // Finish a bridge while the slag is still cooling to avoid the crust entirely.
-const crustCfg = { enabled: false, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2 };
+const crustCfg = {
+  enabled: false, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2,
+  kickMin: 40, kickMax: 70,   // Phase 15: degrees the filter is knocked when slag lands
+  drift: 10,                  // Phase 15: degrees/second the filter drifts while slag cools
+};
 const crusts = [];   // { bridge, u (0..1 along bridge), state: 'cooling'|'hard', t, hp }
 let crustTimer = 0;
 
@@ -407,7 +414,38 @@ function spawnCrust() {
   const free = bridges.filter((b) => !b.done && !crusts.some((c) => c.bridge === b.id));
   if (!free.length) return;
   const b = free[Math.floor(Math.random() * free.length)];
-  crusts.push({ bridge: b.id, u: 0.25 + Math.random() * 0.5, state: 'cooling', t: 0, hp: crustCfg.hp });
+  const dir = Math.random() < 0.5 ? -1 : 1;
+  crusts.push({ bridge: b.id, u: 0.25 + Math.random() * 0.5, state: 'cooling', t: 0, hp: crustCfg.hp, dir });
+  shockBridge(b, dir);
+}
+
+/* ===== PHASE 15: Crust repositioning (forced filter moves) =============== */
+// 1) Thermal shock: when slag lands, the cross-filter is knocked off its angle
+//    and the highlight progress is lost.
+// 2) Drift: while the slag is still cooling, the filter keeps creeping the same
+//    way, so you must keep re-aiming until the bridge is lit (or the crust hardens).
+function shockBridge(b, dir) {
+  // random kick of kickMin..kickMax degrees; retry (alternating direction) so the
+  // shock never lands the filter near the answer by luck
+  let next = b.angle;
+  for (let i = 0; i < 40; i++) {
+    const kick = crustCfg.kickMin + Math.random() * (crustCfg.kickMax - crustCfg.kickMin);
+    next = norm360(b.angle + (i % 2 ? -dir : dir) * kick);
+    if (angDist90(next, b.target) >= 25) break;
+  }
+  b.angle = next;
+  b.progress = 0;
+  b.shock = 0.8;
+}
+function driftFilters(dt) {
+  for (const c of crusts) {
+    if (c.state !== 'cooling') continue;
+    const b = bridges[c.bridge];
+    if (b.done) continue;
+    // the filter always creeps AWAY from the stress angle, so you must keep steering back
+    const s = ((((b.angle - b.target) % 90) + 135) % 90) - 45;   // -45..45
+    b.angle = norm360(b.angle + (s >= 0 ? 1 : -1) * crustCfg.drift * dt);
+  }
 }
 function updateCrusts(dt) {
   if (!crustCfg.enabled) return;
@@ -416,6 +454,7 @@ function updateCrusts(dt) {
     crustTimer += crustCfg.interval;
     if (crusts.length < crustCfg.max) spawnCrust();
   }
+  driftFilters(dt);
   for (const c of crusts) {
     c.t += dt;
     if (c.state === 'cooling' && c.t >= crustCfg.cool) { c.state = 'hard'; c.t = 0; }
@@ -774,6 +813,11 @@ function drawNode(b) {
   const pw = b.powered || b.done;
   ctx.save();
   ctx.translate(n.x, n.y);
+  if (b.shock > 0) {   // Phase 15: shake + red flash on thermal shock
+    ctx.translate(Math.sin(game.clock * 60) * 4 * b.shock, 0);
+    ctx.strokeStyle = `rgba(255,70,40,${b.shock})`; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(0, 0, r + 12, 0, TAU); ctx.stroke();
+  }
 
   // housing
   ctx.beginPath(); ctx.arc(0, 0, r + 9, 0, TAU);
@@ -838,7 +882,8 @@ function drawNode(b) {
   ctx.restore();
   text(String(b.id + 1), n.x - (r + 6), n.y - (r + 6) + 4, { size: 12, bold: true, align: 'center', color: '#ffb347' });
 
-  if (!pw && b.blocked) text('BLOCKED', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ffb347' });
+  if (b.shock > 0) text('THERMAL SHOCK!', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ff5040' });
+  else if (!pw && b.blocked) text('BLOCKED', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ffb347' });
   else if (!pw && levers.enabled) text('NO POWER', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ff6a50' });
 }
 
