@@ -90,10 +90,12 @@ const LEVELS = [
     tips: [
       'Pull a lever (keys 1-4, Space, or click) to power its lamp.',
       'The lowest lever drowns first - light bridge 1 first!',
+      'Cooling slag hardens into a crust that blocks a bridge - chip it (click or X).',
     ],
     timeLimit: 60,
     tutorial: false,
     water: { enabled: true, startY: 585, step: 40, interval: 10, speed: 80 },
+    crusts: { enabled: true, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2 },
     levers: {
       enabled: true,
       warnTime: 3,
@@ -126,6 +128,7 @@ function loadLevel(index) {
   bridges = L.bridges.map((d, i) => createBridge(d, i, rng));
   initWater(L.water);
   initLevers(L.levers);
+  initCrusts(L.crusts);
   initTutorial(L.tutorial);
 }
 
@@ -208,6 +211,7 @@ function onKeyPress(code) {
 
   if (code === 'KeyQ' || code === 'ArrowUp') selectNext(-1);
   else if (code === 'KeyE' || code === 'Tab' || code === 'ArrowDown') selectNext(1);
+  else if (code === 'KeyX') chipCrust(bridges[game.selected]);
   else if (code === 'Space') {
     if (levers.enabled && game.selected >= 0) toggleLever(levers.list[game.selected]);
   } else {
@@ -242,6 +246,7 @@ canvas.addEventListener('mousedown', (e) => {
   if (!isPlaying()) return;
 
   if (leverClick(p.x, p.y)) return;
+  if (crustClick(p.x, p.y)) return;
   const i = nodeAt(p.x, p.y);
   if (i >= 0) {
     selectBridge(i, true);
@@ -284,14 +289,16 @@ function handleHeldKeys(dt) {
 
 /* ===== PHASE 6: Highlight logic ========================================== */
 function isBridgeBlocked(b) {
-  return false; // Phase 14 hook: cooling slag crusts will block a bridge here
+  // Phase 14: a hardened slag crust blocks the light on its bridge
+  return crusts.some((c) => c.bridge === b.id && c.state === 'hard');
 }
 
 function updateBridges(dt) {
   for (const b of bridges) {
     const d = angDist90(b.angle, b.target);
     b.closeness = clamp(1 - d / FALLOFF, 0, 1);
-    b.powered = isBridgePowered(b.id) && !isBridgeBlocked(b);
+    b.blocked = isBridgeBlocked(b);
+    b.powered = isBridgePowered(b.id) && !b.blocked;
     b.locked = b.powered && d <= b.tol;
     if (b.done) { b.progress = 1; continue; }
     if (b.locked) b.progress = Math.min(1, b.progress + dt / b.hold);
@@ -381,6 +388,97 @@ function updateLevers() {
   }
 }
 
+/* ===== PHASE 14: Cooling slag crusts (hazard) ============================ */
+// A patch of molten slag lands on a bridge, COOLS for a few seconds (orange),
+// then HARDENS (dark) and blocks that bridge until you chip it off.
+// Finish a bridge while the slag is still cooling to avoid the crust entirely.
+const crustCfg = { enabled: false, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2 };
+const crusts = [];   // { bridge, u (0..1 along bridge), state: 'cooling'|'hard', t, hp }
+let crustTimer = 0;
+
+function initCrusts(cfg) {
+  crusts.length = 0;
+  crustCfg.enabled = !!(cfg && cfg.enabled);
+  if (!crustCfg.enabled) return;
+  Object.assign(crustCfg, cfg);
+  crustTimer = cfg.first;
+}
+function spawnCrust() {
+  const free = bridges.filter((b) => !b.done && !crusts.some((c) => c.bridge === b.id));
+  if (!free.length) return;
+  const b = free[Math.floor(Math.random() * free.length)];
+  crusts.push({ bridge: b.id, u: 0.25 + Math.random() * 0.5, state: 'cooling', t: 0, hp: crustCfg.hp });
+}
+function updateCrusts(dt) {
+  if (!crustCfg.enabled) return;
+  crustTimer -= dt;
+  if (crustTimer <= 0) {
+    crustTimer += crustCfg.interval;
+    if (crusts.length < crustCfg.max) spawnCrust();
+  }
+  for (const c of crusts) {
+    c.t += dt;
+    if (c.state === 'cooling' && c.t >= crustCfg.cool) { c.state = 'hard'; c.t = 0; }
+  }
+  for (let i = crusts.length - 1; i >= 0; i--) {
+    if (bridges[crusts[i].bridge].done) crusts.splice(i, 1);   // lit in time: crust is gone
+  }
+}
+function crustRect(c) {
+  const b = bridges[c.bridge];
+  return { x: b.x + b.w * c.u - 28, y: b.y - 8, w: 56, h: b.h + 16 };
+}
+function chipCrust(b) {
+  if (!b) return false;
+  const c = crusts.find((v) => v.bridge === b.id && v.state === 'hard');
+  if (!c) return false;
+  c.hp--;
+  if (c.hp <= 0) crusts.splice(crusts.indexOf(c), 1);
+  return true;
+}
+function crustClick(mx, my) {
+  for (const c of crusts) {
+    if (c.state !== 'hard') continue;
+    const r = crustRect(c);
+    if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+      selectBridge(c.bridge, false);
+      return chipCrust(bridges[c.bridge]);
+    }
+  }
+  return false;
+}
+function drawCrusts(b) {
+  for (const c of crusts) {
+    if (c.bridge !== b.id) continue;
+    const cx = b.x + b.w * c.u, cy = b.y + b.h / 2;
+    if (c.state === 'cooling') {
+      const f = clamp(c.t / crustCfg.cool, 0, 1);
+      const pulse = 0.8 + Math.sin(game.clock * 8) * 0.2;
+      const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, 30);
+      g.addColorStop(0, `rgba(255,${Math.round(lerp(230, 110, f))},60,${0.95 * pulse})`);
+      g.addColorStop(1, 'rgba(200,60,20,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(cx, cy, 20 + 10 * f, 16, 0, 0, TAU); ctx.fill();
+      text('COOLING', cx, b.y - 9, { size: 10, bold: true, align: 'center', color: '#ff9a40', alpha: 0.6 + 0.4 * pulse });
+    } else {
+      ctx.beginPath();
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * TAU;
+        const rad2 = 22 + ((i * 7 + Math.round(c.u * 10)) % 5) * 2.2;
+        const px = cx + Math.cos(a) * rad2, py = cy + Math.sin(a) * rad2 * 0.62;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = '#2a2522'; ctx.fill();
+      ctx.strokeStyle = '#6b5648'; ctx.lineWidth = 2; ctx.stroke();
+      if (c.hp < crustCfg.hp) {
+        ctx.strokeStyle = '#ff9a40'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(cx - 12, cy - 8); ctx.lineTo(cx - 2, cy); ctx.lineTo(cx + 6, cy - 4); ctx.lineTo(cx + 14, cy + 8); ctx.stroke();
+      }
+      text('CLICK / X', cx, b.y - 9, { size: 10, bold: true, align: 'center', color: '#ffcf70' });
+    }
+  }
+}
+
 /* ===== PHASE 11: Level 1 tutorial hints ================================== */
 const tut = { active: false, step: 0, rotated: 0, selectedByPlayer: false };
 const TUT_TEXT = [
@@ -426,6 +524,7 @@ function update(dt) {
   updateBridges(dt);
   updateWater(dt);
   updateLevers();
+  updateCrusts(dt);
   updateTutorial();
   checkEnd();
 }
@@ -665,6 +764,7 @@ function drawBridge(b) {
   ctx.fillStyle = '#3b312b';
   ctx.fillRect(b.x - 6, b.y - 4, 12, b.h + 8);
   ctx.fillRect(b.x + b.w - 6, b.y - 4, 12, b.h + 8);
+  drawCrusts(b);
   if (b.done) text('LIT', b.x + b.w / 2, b.y + b.h + 16, { size: 12, bold: true, align: 'center', color: '#ffcf70' });
 }
 
@@ -738,7 +838,8 @@ function drawNode(b) {
   ctx.restore();
   text(String(b.id + 1), n.x - (r + 6), n.y - (r + 6) + 4, { size: 12, bold: true, align: 'center', color: '#ffb347' });
 
-  if (!pw && levers.enabled) text('NO POWER', n.x, n.y + r + 59, { size: 10, bold: true, align: 'center', color: '#ff6a50' });
+  if (!pw && b.blocked) text('BLOCKED', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ffb347' });
+  else if (!pw && levers.enabled) text('NO POWER', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ff6a50' });
 }
 
 /* ===== PHASE 12: Draw water ============================================== */
@@ -905,7 +1006,7 @@ function drawMenu() {
   ctx.strokeStyle = 'rgba(255,190,90,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
   const rows = [
     ['MOUSE', 'click a dial to select  -  drag around it or scroll to rotate'],
-    ['KEYS', 'Q / E select  -  A / D rotate (Shift = fine)'],
+    ['KEYS', 'Q / E select  -  A / D rotate (Shift = fine)  -  X chip crust'],
     ['LEVERS', '1-4 or Space or click to pull  -  Level 2 only'],
     ['OTHER', 'R restart  -  Esc menu  -  Enter confirm'],
   ];
