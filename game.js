@@ -3,7 +3,8 @@ const ctx = canvas.getContext('2d');
 
 const game = {
   state: 'menu',      // menu | playing | win | lose
-  level: 1,
+  level: 1,           // current / selected level number (1-based)
+  levelData: null,    // the active entry from LEVELS (set by loadLevel)
   time: 0,            // total running time (used for animation)
   stateTime: 0,       // seconds spent in the current win / lose screen
   width: canvas.width,
@@ -11,7 +12,7 @@ const game = {
   bridgesDone: 0,
   bridgesTotal: 0,
   complete: false,    // true when every bridge is highlighted
-  timeLimit: 90,      // seconds allowed for this level
+  timeLimit: 90,      // seconds allowed for this level (set by loadLevel)
   timeLeft: 90,       // countdown shown in the HUD
   timeUp: false,      // true when the countdown reaches zero
   endDelay: 0,        // short pause before the win / lose screen appears
@@ -24,17 +25,61 @@ const LAYOUT = {
   ceilingY: 36,
   floorY: 490,
   pool: { x: 110, y: 438, w: 740, h: 52 },
+  nodeY: 175,          // height of every polariscope
   bridgeY: 348,        // top of every bridge deck
   bridgeH: 26,
-  bridgeW: 170
+  bridgeW: 170         // set per level by loadLevel
 };
 
-// ---------- Highlight tuning (levels will override these later) ----------
+// ---------- Highlight tuning (overwritten per level by loadLevel) ----------
 const CONFIG = {
   zone: 0.93,          // align value needed to count as "in the zone" (~15 deg tolerance)
   holdTime: 1.2,       // seconds to hold the angle to finish a bridge
   drainTime: 2.4       // seconds for progress to fall back to zero when you drift away
 };
+
+// ---------- Level data ----------
+// Everything that makes a level different lives here.
+// nodes:   one polariscope + bridge pair each. x = position, target = best filter angle (degrees)
+// hazards: switches for the features built in Phases 12 to 15 (all off for now)
+const LEVELS = [
+  {
+    id: 1,
+    name: 'Guided Start',
+    desc: '3 bridges, calm hall, generous timing',
+    timeLimit: 90,
+    zone: 0.93,
+    holdTime: 1.2,
+    drainTime: 2.4,
+    bridgeW: 170,
+    nodes: [
+      { x: 300, target: 50 },
+      { x: 480, target: 110 },
+      { x: 660, target: 20 }
+    ],
+    hints: true,                                   // tutorial hints (Phase 11)
+    hazards: { water: false, levers: false, crusts: false }
+  },
+  {
+    id: 2,
+    name: 'Foundry Floor',
+    desc: '5 bridges, tighter timing, hazards coming soon',
+    timeLimit: 80,
+    zone: 0.95,
+    holdTime: 1.5,
+    drainTime: 2.0,
+    bridgeW: 110,
+    nodes: [
+      { x: 240, target: 35 },
+      { x: 360, target: 140 },
+      { x: 480, target: 80 },
+      { x: 600, target: 160 },
+      { x: 720, target: 10 }
+    ],
+    hints: false,
+    hazards: { water: false, levers: false, crusts: false }   // switched on in Phases 12 to 16
+  }
+];
 
 // ---------- Input ----------
 const input = {
@@ -199,14 +244,14 @@ function makePolariscope(x, y, targetDeg) {
 
 let selected = 0;                   // index of the active polariscope
 
+// build the polariscopes of the active level from its data
 function setupPolariscopes() {
   polariscopes.length = 0;
-  polariscopes.push(makePolariscope(300, 175, 50));
-  polariscopes.push(makePolariscope(480, 175, 110));
-  polariscopes.push(makePolariscope(660, 175, 20));
+  for (const node of game.levelData.nodes) {
+    polariscopes.push(makePolariscope(node.x, LAYOUT.nodeY, node.target));
+  }
   selected = 0;
 }
-setupPolariscopes();
 
 // how close the filter is to its best angle: 1 = perfect, 0 = worst
 function computeAlign(p) {
@@ -226,10 +271,10 @@ function polariscopeUnderMouse() {
 function updatePolariscopes(dt) {
   const n = polariscopes.length;
 
-  // select with number keys or Tab / Q / E
-  if (wasPressed('Digit1') && n > 0) selected = 0;
-  if (wasPressed('Digit2') && n > 1) selected = 1;
-  if (wasPressed('Digit3') && n > 2) selected = 2;
+  // select with number keys (1 to 9) or Tab / Q / E
+  for (let i = 0; i < Math.min(n, 9); i++) {
+    if (wasPressed('Digit' + (i + 1))) selected = i;
+  }
   if (wasPressed('Tab', 'KeyE')) selected = (selected + 1) % n;
   if (wasPressed('KeyQ')) selected = (selected - 1 + n) % n;
 
@@ -290,8 +335,9 @@ function drawPolariscope(p, index) {
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // light beam (brighter when the filter is well aligned)
+  // light beam (brighter when the filter is well aligned); width follows the bridge
   const beamBottom = LAYOUT.bridgeY - 3;
+  const beamHalf = LAYOUT.bridgeW * 0.45;
   const bright = 0.06 + p.align * 0.30;
   const bg = ctx.createLinearGradient(0, p.y, 0, beamBottom);
   bg.addColorStop(0, `rgba(255, 244, 210, ${bright + 0.1})`);
@@ -300,8 +346,8 @@ function drawPolariscope(p, index) {
   ctx.beginPath();
   ctx.moveTo(p.x - 24, p.y + 22);
   ctx.lineTo(p.x + 24, p.y + 22);
-  ctx.lineTo(p.x + 78, beamBottom);
-  ctx.lineTo(p.x - 78, beamBottom);
+  ctx.lineTo(p.x + beamHalf, beamBottom);
+  ctx.lineTo(p.x - beamHalf, beamBottom);
   ctx.closePath();
   ctx.fill();
 
@@ -452,7 +498,6 @@ function setupBridges() {
   game.bridgesDone = 0;
   game.complete = false;
 }
-setupBridges();
 
 // ---------- Highlight logic ----------
 // Hold the filter inside the zone to fill progress. Drift out and progress
@@ -564,19 +609,19 @@ function drawBridge(b) {
     ctx.fill();
   }
 
-  // status text and hold-progress bar under the bridge
+  // short status text (fits narrow bridges) and hold-progress bar under the bridge
   const p = polariscopes[b.source];
   let label, color;
-  if (b.done) { label = 'Bridge ' + b.id + ': HIGHLIGHTED'; color = '#7dff9a'; }
-  else if (p.inZone) { label = 'Bridge ' + b.id + ': HOLD...'; color = '#ffd27a'; }
-  else { label = 'Bridge ' + b.id + ': find the angle'; color = '#c9a07a'; }
+  if (b.done) { label = '#' + b.id + ' DONE'; color = '#7dff9a'; }
+  else if (p.inZone) { label = '#' + b.id + ' HOLD...'; color = '#ffd27a'; }
+  else { label = '#' + b.id + ' find angle'; color = '#c9a07a'; }
 
   ctx.fillStyle = color;
   ctx.font = '12px monospace';
   ctx.textAlign = 'center';
   ctx.fillText(label, b.x + b.w / 2, b.y + b.h + 20);
 
-  const bw = 110;
+  const bw = Math.min(110, b.w - 20);
   const bx = b.x + b.w / 2 - bw / 2;
   const by = b.y + b.h + 27;
   ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -676,15 +721,16 @@ function drawHUD() {
   ctx.font = '12px monospace';
   ctx.fillStyle = '#8a6a50';
   ctx.textAlign = 'center';
-  ctx.fillText('Drag / wheel / A-D: rotate     1-3, Tab, Q, E: select     Esc: menu', W / 2, game.height - 14);
+  ctx.fillText('Drag / wheel / A-D: rotate     1-' + polariscopes.length + ', Tab, Q, E: select     Esc: menu',
+               W / 2, game.height - 14);
   ctx.textAlign = 'left';
 
-  // toast message (bridge completed, etc.)
+  // toast message (bridge completed, level name, etc.)
   if (game.toast.life > 0) {
     const a = Math.min(1, game.toast.life * 2);
     ctx.globalAlpha = a;
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(W / 2 - 130, 52, 260, 30);
+    ctx.fillRect(W / 2 - 150, 52, 300, 30);
     ctx.fillStyle = '#7dff9a';
     ctx.font = 'bold 14px monospace';
     ctx.textAlign = 'center';
@@ -695,11 +741,11 @@ function drawHUD() {
 }
 
 // ---------- Shared UI helpers ----------
-function drawButton(r, label, hover, color) {
+function drawButton(r, label, hover, color, active) {
   ctx.fillStyle = hover ? color.hover : color.base;
   ctx.fillRect(r.x, r.y, r.w, r.h);
-  ctx.strokeStyle = '#ffd27a';
-  ctx.lineWidth = 3;
+  ctx.strokeStyle = active ? '#ffffff' : '#ffd27a';
+  ctx.lineWidth = active ? 4 : 3;
   ctx.strokeRect(r.x, r.y, r.w, r.h);
   ctx.fillStyle = '#1a0f08';
   ctx.font = 'bold 20px monospace';
@@ -729,12 +775,40 @@ function drawStar(cx, cy, radius, filled) {
 const BTN_ORANGE = { base: '#c8641a', hover: '#ff9a3c' };
 const BTN_GREEN = { base: '#3c9a52', hover: '#6bdc82' };
 
+// ---------- Level loading ----------
+// Reads a level from LEVELS and rebuilds everything that depends on it.
+function loadLevel(n) {
+  const index = Math.max(1, Math.min(LEVELS.length, n)) - 1;
+  const L = LEVELS[index];
+
+  game.level = L.id;
+  game.levelData = L;
+  game.timeLimit = L.timeLimit;
+  game.timeLeft = L.timeLimit;
+  game.timeUp = false;
+  game.complete = false;
+  game.endDelay = 0;
+  game.stars = 0;
+  game.toast.life = 0;
+
+  CONFIG.zone = L.zone;
+  CONFIG.holdTime = L.holdTime;
+  CONFIG.drainTime = L.drainTime;
+  LAYOUT.bridgeW = L.bridgeW;
+
+  setupPolariscopes();
+  setupBridges();
+}
+
 // ---------- Game states ----------
-// menu    -> title screen, waits for Start
+// menu    -> title screen, pick a level
 // playing -> the level runs (timer, filters, bridges)
 // win     -> every bridge highlighted
 // lose    -> timer ran out
-const startButton = { x: 380, y: 330, w: 200, h: 54 };
+const levelButtons = [
+  { x: 290, y: 325, w: 180, h: 54 },
+  { x: 490, y: 325, w: 180, h: 54 }
+];
 const endButtons = {
   retry: { x: 250, y: 335, w: 220, h: 46 },
   menu:  { x: 490, y: 335, w: 220, h: 46 }
@@ -742,25 +816,20 @@ const endButtons = {
 
 // put the current level back to its starting condition
 function resetLevel() {
-  setupPolariscopes();
-  setupBridges();
-  game.timeLeft = game.timeLimit;
-  game.timeUp = false;
-  game.complete = false;
-  game.endDelay = 0;
-  game.stars = 0;
-  game.toast.life = 0;
+  loadLevel(game.level);
 }
 
-function startGame() {
-  resetLevel();
+function startGame(level) {
+  if (level) game.level = level;
+  loadLevel(game.level);
   game.state = 'playing';
   canvas.style.cursor = 'default';
+  showToast('Level ' + game.level + ': ' + game.levelData.name);
 }
 
 function goToMenu() {
   game.state = 'menu';
-  resetLevel();
+  loadLevel(game.level);
   canvas.style.cursor = 'default';
 }
 
@@ -775,12 +844,23 @@ function endGame(won) {
 }
 
 function updateMenu(dt) {
-  const over = overRect(startButton);
-  canvas.style.cursor = over ? 'pointer' : 'default';
-
-  if ((input.mouse.clicked && over) || wasPressed('Enter', 'Space')) {
-    startGame();
+  let hoverIdx = -1;
+  for (let i = 0; i < levelButtons.length; i++) {
+    if (overRect(levelButtons[i])) hoverIdx = i;
   }
+  canvas.style.cursor = hoverIdx >= 0 ? 'pointer' : 'default';
+
+  // hovering a button previews that level
+  if (hoverIdx >= 0 && game.level !== hoverIdx + 1) game.level = hoverIdx + 1;
+
+  // left / right arrows change the selected level
+  if (wasPressed('ArrowLeft')) game.level = Math.max(1, game.level - 1);
+  if (wasPressed('ArrowRight')) game.level = Math.min(LEVELS.length, game.level + 1);
+
+  if (input.mouse.clicked && hoverIdx >= 0) startGame(hoverIdx + 1);
+  else if (wasPressed('Digit1')) startGame(1);
+  else if (wasPressed('Digit2')) startGame(2);
+  else if (wasPressed('Enter', 'Space')) startGame(game.level);
 }
 
 function updatePlaying(dt) {
@@ -851,16 +931,28 @@ function drawMenu() {
   }
   ctx.fillStyle = '#8a6a50';
   ctx.font = '13px monospace';
-  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: 1-3, Tab, Q, E', W / 2, 300);
+  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: number keys, Tab, Q, E', W / 2, 300);
 
-  // start button
-  drawButton(startButton, 'START', overRect(startButton), BTN_ORANGE);
+  // level buttons (the selected level has a white border)
+  for (let i = 0; i < levelButtons.length; i++) {
+    const b = levelButtons[i];
+    drawButton(b, 'LEVEL ' + (i + 1), overRect(b), BTN_ORANGE, game.level === i + 1);
+  }
+
+  // description of the selected level
+  const L = LEVELS[game.level - 1];
+  ctx.fillStyle = '#ffd27a';
+  ctx.font = 'bold 15px monospace';
+  ctx.fillText(L.name, W / 2, 406);
+  ctx.fillStyle = '#c9a07a';
+  ctx.font = '13px monospace';
+  ctx.fillText(L.desc, W / 2, 428);
 
   // blinking prompt
   if (Math.floor(game.time * 1.6) % 2 === 0) {
     ctx.fillStyle = '#ffd27a';
-    ctx.font = '14px monospace';
-    ctx.fillText('or press ENTER', W / 2, 412);
+    ctx.font = '13px monospace';
+    ctx.fillText('Click a level, press 1 / 2, or ENTER to start the selected one', W / 2, 470);
   }
 
   ctx.textAlign = 'left';
@@ -898,30 +990,34 @@ function drawEndScreen() {
   ctx.fillText(won ? 'STAGE CLEARED' : 'SLAG COOLED', W / 2, py + 52);
   ctx.shadowBlur = 0;
 
+  ctx.fillStyle = '#8a6a50';
+  ctx.font = '13px monospace';
+  ctx.fillText('Level ' + game.level + ': ' + game.levelData.name, W / 2, py + 76);
+
   if (won) {
     // stars appear one after another
     for (let i = 0; i < 3; i++) {
       const shown = game.stateTime > 0.3 + i * 0.3;
       const filled = shown && i < game.stars;
-      drawStar(W / 2 + (i - 1) * 62, py + 110, 24, filled);
+      drawStar(W / 2 + (i - 1) * 62, py + 120, 24, filled);
     }
 
     const used = game.timeLimit - game.timeLeft;
     ctx.fillStyle = '#e8c9a0';
     ctx.font = '16px monospace';
-    ctx.fillText('Time used: ' + used.toFixed(1) + 's   |   Time left: ' + game.timeLeft.toFixed(1) + 's', W / 2, py + 175);
+    ctx.fillText('Time used: ' + used.toFixed(1) + 's   |   Time left: ' + game.timeLeft.toFixed(1) + 's', W / 2, py + 182);
     ctx.fillStyle = '#c9a07a';
     ctx.font = '14px monospace';
-    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 205);
+    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 208);
   } else {
     ctx.fillStyle = '#e8c9a0';
     ctx.font = '16px monospace';
-    ctx.fillText("Time ran out before every bridge was checked.", W / 2, py + 105);
+    ctx.fillText('Time ran out before every bridge was checked.', W / 2, py + 120);
     ctx.fillStyle = '#c9a07a';
     ctx.font = '14px monospace';
-    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 140);
+    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 152);
     ctx.fillStyle = '#8a6a50';
-    ctx.fillText('Tip: hold each filter in the green zone until the bar fills.', W / 2, py + 175);
+    ctx.fillText('Tip: hold each filter in the green zone until the bar fills.', W / 2, py + 184);
   }
 
   // buttons
@@ -1062,6 +1158,9 @@ function draw() {
 
   if (game.state === 'win' || game.state === 'lose') drawEndScreen();
 }
+
+// ---------- Start ----------
+loadLevel(1);          // builds the scene behind the menu
 
 // ---------- Loop ----------
 let last = performance.now();
