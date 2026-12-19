@@ -43,7 +43,9 @@ const CONFIG = {
 // Everything that makes a level different lives here.
 // nodes:   one polariscope + bridge pair each. x = position, target = best filter angle (degrees)
 // hints:   turns on the step-by-step tutorial
-// hazards: switches for the features built in Phases 12 to 15 (all off for now)
+// hazards: switches for the features built in Phases 12 to 15
+// water:   settings used when hazards.water is true
+//          interval = seconds between rises, stepH = pixels per rise, maxSteps = highest tide
 const LEVELS = [
   {
     id: 1,
@@ -60,12 +62,13 @@ const LEVELS = [
       { x: 660, target: 20 }
     ],
     hints: true,
-    hazards: { water: false, levers: false, crusts: false }
+    hazards: { water: false, levers: false, crusts: false },
+    water: null
   },
   {
     id: 2,
     name: 'Foundry Floor',
-    desc: '5 bridges, tighter timing, no hints',
+    desc: '5 bridges, rising water, no hints',
     timeLimit: 80,
     zone: 0.95,
     holdTime: 1.5,
@@ -79,7 +82,8 @@ const LEVELS = [
       { x: 720, target: 10 }
     ],
     hints: false,
-    hazards: { water: false, levers: false, crusts: false }   // switched on in Phases 12 to 16
+    hazards: { water: true, levers: false, crusts: false },   // levers and crusts come in Phases 13 to 16
+    water: { interval: 10, stepH: 12, maxSteps: 7 }
   }
 ];
 
@@ -637,6 +641,166 @@ function drawBridges() {
   for (const b of bridges) drawBridge(b);
 }
 
+// ---------- Rising water ----------
+// The water climbs one step every few seconds (level data sets the timing).
+// "level" is the current height in pixels and eases toward "target".
+// Phase 13 hangs the control levers at different heights so the water can submerge them.
+const water = {
+  enabled: false,
+  interval: 10,        // seconds between rises
+  stepH: 12,           // pixels gained per rise
+  maxSteps: 7,
+  step: 0,             // how many rises have happened
+  timer: 10,           // seconds until the next rise
+  level: 0,            // current water height in pixels (eased)
+  target: 0            // height the water is rising toward
+};
+
+const steam = [];      // little white puffs where water meets hot slag
+
+function resetWater() {
+  const L = game.levelData;
+  water.enabled = !!(L.hazards && L.hazards.water && L.water);
+  water.interval = water.enabled ? L.water.interval : 10;
+  water.stepH = water.enabled ? L.water.stepH : 12;
+  water.maxSteps = water.enabled ? L.water.maxSteps : 0;
+  water.step = 0;
+  water.timer = water.interval;
+  water.level = 0;
+  water.target = 0;
+  steam.length = 0;
+}
+
+// y position of the water surface (smaller y = higher up the screen)
+function waterSurfaceY() {
+  return LAYOUT.floorY - water.level;
+}
+
+function updateWater(dt) {
+  if (!water.enabled) return;
+
+  // the tide only moves while the countdown is running
+  if (!game.timerPaused && !game.complete && !game.timeUp) {
+    if (water.step < water.maxSteps) {
+      water.timer -= dt;
+      if (water.timer <= 0) {
+        water.step++;
+        water.target = water.step * water.stepH;
+        water.timer += water.interval;
+        showToast('The water is rising!');
+      }
+    }
+  }
+
+  // ease toward the target height
+  water.level += (water.target - water.level) * Math.min(1, dt * 3);
+
+  // steam where the water has covered the hot slag
+  if (water.level > LAYOUT.floorY - LAYOUT.pool.y + 2 && Math.random() < dt * 14) {
+    const p = LAYOUT.pool;
+    steam.push({
+      x: p.x + Math.random() * p.w,
+      y: waterSurfaceY(),
+      r: 4 + Math.random() * 6,
+      vy: 20 + Math.random() * 20,
+      life: 1
+    });
+  }
+}
+
+function updateSteam(dt) {
+  for (let i = steam.length - 1; i >= 0; i--) {
+    const s = steam[i];
+    s.y -= s.vy * dt;
+    s.r += dt * 6;
+    s.life -= dt * 0.8;
+    if (s.life <= 0) steam.splice(i, 1);
+  }
+}
+
+function drawWater() {
+  if (water.level < 0.5) return;
+
+  const W = game.width;
+  const top = waterSurfaceY();
+  const bottom = LAYOUT.floorY;
+
+  // water body
+  const g = ctx.createLinearGradient(0, top, 0, bottom);
+  g.addColorStop(0, 'rgba(70, 150, 220, 0.50)');
+  g.addColorStop(1, 'rgba(20, 60, 130, 0.75)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, bottom);
+  for (let x = 0; x <= W; x += 8) {
+    const wave = Math.sin(x * 0.03 + game.time * 2) * 2.5 +
+                 Math.sin(x * 0.07 - game.time * 1.5) * 1.5;
+    ctx.lineTo(x, top + wave);
+  }
+  ctx.lineTo(W, bottom);
+  ctx.closePath();
+  ctx.fill();
+
+  // bright surface line
+  ctx.strokeStyle = 'rgba(190, 235, 255, 0.8)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 8) {
+    const wave = Math.sin(x * 0.03 + game.time * 2) * 2.5 +
+                 Math.sin(x * 0.07 - game.time * 1.5) * 1.5;
+    if (x === 0) ctx.moveTo(x, top + wave);
+    else ctx.lineTo(x, top + wave);
+  }
+  ctx.stroke();
+
+  // steam puffs
+  for (const s of steam) {
+    ctx.globalAlpha = Math.max(0, s.life) * 0.35;
+    ctx.fillStyle = '#e8f4ff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// vertical tide gauge on the right-hand pillar
+function drawWaterGauge() {
+  if (!water.enabled) return;
+
+  const gx = 932, gy = 78, gw = 16, gh = 200;
+  const warn = water.step < water.maxSteps && water.timer <= 3 && !game.timerPaused;
+  const blink = Math.floor(game.time * 5) % 2 === 0;
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 11px monospace';
+  ctx.fillStyle = warn && blink ? '#ff6a5a' : '#9fd6ff';
+  ctx.fillText('WATER', gx + gw / 2, gy - 8);
+
+  // gauge frame and fill
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(gx, gy, gw, gh);
+  const frac = water.maxSteps ? water.level / (water.maxSteps * water.stepH) : 0;
+  ctx.fillStyle = '#4aa0ec';
+  ctx.fillRect(gx, gy + gh * (1 - frac), gw, gh * frac);
+
+  // one tick per step
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  for (let i = 1; i < water.maxSteps; i++) {
+    ctx.fillRect(gx, gy + gh * (1 - i / water.maxSteps) - 1, gw, 2);
+  }
+  ctx.strokeStyle = warn && blink ? '#ff6a5a' : '#7a5a42';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(gx, gy, gw, gh);
+
+  // countdown to the next rise
+  ctx.font = '11px monospace';
+  ctx.fillStyle = warn && blink ? '#ff6a5a' : '#c9e8ff';
+  if (water.step >= water.maxSteps) ctx.fillText('MAX', gx + gw / 2, gy + gh + 16);
+  else ctx.fillText('+' + Math.ceil(water.timer) + 's', gx + gw / 2, gy + gh + 16);
+  ctx.textAlign = 'left';
+}
+
 // ---------- Tutorial (Level 1 hints) ----------
 // A short chain of steps that teaches the mechanic. Each step names the filter
 // to focus on and the message to show. The timer waits until bridge 1 is done.
@@ -846,6 +1010,9 @@ function drawHUD() {
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
 
+  // water gauge (only on levels with rising water)
+  drawWaterGauge();
+
   // controls hint (bottom, over the floor)
   ctx.font = '12px monospace';
   ctx.fillStyle = '#8a6a50';
@@ -929,6 +1096,7 @@ function loadLevel(n) {
   setupPolariscopes();
   setupBridges();
   resetTutorial();
+  resetWater();
 }
 
 // ---------- Game states ----------
@@ -1002,6 +1170,7 @@ function updatePlaying(dt) {
   updatePolariscopes(dt);
   updateBridges(dt);
   updateTutorial(dt);
+  updateWater(dt);
   updateHUD(dt);
 
   // short pause so the last flash or the final tick is visible, then switch screens
@@ -1175,6 +1344,7 @@ function update(dt) {
   else updateEnd(dt);                       // win or lose
 
   updateBubbles(dt);
+  updateSteam(dt);
 
   endInputFrame();   // must stay LAST in update
 }
@@ -1279,6 +1449,7 @@ function draw() {
   drawFloor();
   drawSlagPool();
   drawBridges();
+  drawWater();            // in front of the pool and bridge supports, behind the filters
   drawPolariscopes();
 
   if (game.state === 'menu') {
