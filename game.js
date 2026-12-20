@@ -93,10 +93,11 @@ const LEVELS = [
       'Cooling slag knocks the filter off-angle and makes it drift - re-aim fast!',
       'Once it hardens into a crust, chip it off (click or X).',
     ],
-    timeLimit: 60,
+    timeLimit: 55,   // tuned in Phase 20 with the balance simulator
     tutorial: false,
     water: { enabled: true, startY: 585, step: 40, interval: 10, speed: 80 },
-    crusts: { enabled: true, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2 },
+    // Phase 20 balance: crusts every 7s, up to 3 at once, 3 chips each
+    crusts: { enabled: true, first: 6, interval: 7, max: 3, cool: 3, hp: 3 },
     levers: {
       enabled: true,
       warnTime: 3,
@@ -755,7 +756,10 @@ function drawTrans() {
   ctx.fillRect(0, 0, W, H);
 }
 
-function startLevel(i) { transitionTo(() => loadLevel(i)); }       // fade + 3-2-1 intro
+function startLevel(i) {                                           // fade + 3-2-1 intro
+  if (!isUnlocked(i)) { game.lockMsg = 2.0; return; }              // level lock: clear the previous level first
+  transitionTo(() => loadLevel(i));
+}
 function goMenu() {
   transitionTo(() => { game.state = 'menu'; input.drag = null; input.keys = {}; });
 }
@@ -812,7 +816,29 @@ function drawPause() {
 }
 
 /* ===== PHASE 9: Win and lose ============================================= */
-function win() { game.state = 'win'; input.drag = null; fxWin(); }
+// Phase 20: best times saved in the browser (silently skipped if storage is blocked)
+function loadBest(i) {
+  try { const v = parseFloat(window.localStorage.getItem('crucible.best.' + i)); return v > 0 ? v : null; }
+  catch (e) { return null; }
+}
+function saveBest(i, t) {
+  try { window.localStorage.setItem('crucible.best.' + i, String(t)); } catch (e) { /* storage blocked */ }
+}
+// Level lock: level N+1 opens once level N has been cleared (remembered in the browser,
+// with an in-memory fallback so it still works if storage is blocked)
+function isUnlocked(i) {
+  if (i <= 0) return true;
+  return loadBest(i - 1) !== null || !!(game.cleared && game.cleared[i - 1]);
+}
+function win() {
+  game.state = 'win'; input.drag = null; fxWin();
+  game.cleared = game.cleared || {};
+  game.cleared[game.levelIndex] = true;
+  const prev = loadBest(game.levelIndex);
+  game.newBest = prev === null || game.timeUsed < prev;
+  game.best = game.newBest ? game.timeUsed : prev;
+  if (game.newBest) saveBest(game.levelIndex, game.timeUsed);
+}
 function lose(reason) { game.state = 'lose'; game.loseReason = reason; input.drag = null; fxLose(); }
 function checkEnd() {
   if (game.state !== 'play') return;
@@ -823,6 +849,7 @@ function checkEnd() {
 /* ===== PHASE 8: Game states - update ===================================== */
 function update(dt) {
   game.clock += dt;
+  if (game.lockMsg > 0) game.lockMsg -= dt;
   updateTrans(dt);
   if (game.state === 'pause') return;   // Phase 19: timers, water, crusts and particles all freeze
   updateEmbers(dt);
@@ -1346,9 +1373,29 @@ function drawMenu() {
     ctx.strokeStyle = hot ? '#ffcf70' : 'rgba(255,190,90,0.6)'; ctx.lineWidth = 2; ctx.stroke();
     text(btn.label, btn.x + btn.w / 2, btn.y + 26, { size: 18, bold: true, align: 'center', color: '#ffb347' });
     text(btn.sub, btn.x + btn.w / 2, btn.y + 46, { size: 13, align: 'center', color: '#e8d6c4' });
+    const best = loadBest(btn.level);
+    const locked = !isUnlocked(btn.level);
+    text(locked ? 'Clear Level 1 to unlock' : (best ? `BEST ${best.toFixed(1)}s` : 'not cleared yet'),
+      btn.x + btn.w / 2, btn.y + btn.h + 18,
+      { size: 12, align: 'center', color: locked ? '#ff8a70' : (best ? '#9fffb0' : '#b8a592') });
+    if (locked) {                                     // dim the button and draw a padlock
+      rr(btn.x, btn.y, btn.w, btn.h, 10);
+      ctx.fillStyle = '#0a0604'; ctx.fill();
+      ctx.strokeStyle = 'rgba(120,100,90,0.7)'; ctx.lineWidth = 2; ctx.stroke();
+      const lx = btn.x + btn.w / 2, ly = btn.y + btn.h / 2 + 4;
+      ctx.fillStyle = '#9a8878'; ctx.fillRect(lx - 11, ly - 4, 22, 17);
+      ctx.strokeStyle = '#9a8878'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(lx, ly - 4, 7, Math.PI, 0); ctx.stroke();
+      ctx.fillStyle = '#2a1f1a'; ctx.beginPath(); ctx.arc(lx, ly + 4, 2.5, 0, TAU); ctx.fill();
+      text('LOCKED', lx, btn.y + 20, { size: 13, bold: true, align: 'center', color: '#b8a592' });
+    }
   }
   const blink = 0.55 + Math.sin(game.clock * 4) * 0.45;
   text('Press ENTER to start Level 1', W / 2, 490, { size: 16, bold: true, align: 'center', color: '#fff', alpha: blink });
+  if (game.lockMsg > 0) {
+    text('LEVEL 2 IS LOCKED - clear Level 1 first', W / 2, 520,
+      { size: 15, bold: true, align: 'center', color: '#ff5040', alpha: clamp(game.lockMsg * 2, 0, 1), shadow: '#000', blur: 6 });
+  }
 }
 
 function drawReady() {
@@ -1377,6 +1424,8 @@ function drawEnd() {
     text(last ? 'HALL CLEARED!' : 'BRIDGES LIT!', W / 2, py + 66, { size: 42, bold: true, align: 'center', color: '#ffcf70', shadow: '#ff9a30', blur: 22 });
     text(`Level ${game.levelIndex + 1} - ${game.level.name} complete`, W / 2, py + 108, { size: 15, align: 'center', color: '#e8d6c4' });
     text(`Time ${game.timeUsed.toFixed(1)}s   |   Bridges ${lit}/${bridges.length}`, W / 2, py + 138, { size: 15, align: 'center', color: '#9fd8ff' });
+    text(game.newBest ? 'NEW BEST TIME!' : `Best ${game.best.toFixed(1)}s`, W / 2, py + 164,
+      { size: 13, bold: game.newBest, align: 'center', color: game.newBest ? '#9fffb0' : '#9a8878' });
     text(last ? 'ENTER  -  back to menu' : 'ENTER  -  next level', W / 2, py + 196, { size: 18, bold: true, align: 'center', color: '#fff', alpha: blink });
     text('R replay level   |   M or ESC menu', W / 2, py + 232, { size: 13, align: 'center', color: '#9a8878' });
   } else {
