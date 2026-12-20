@@ -16,6 +16,7 @@ const game = {
   timeLimit: 90,      // seconds allowed for this level (set by loadLevel)
   timeLeft: 90,       // countdown shown in the HUD
   timeUp: false,      // true when the countdown reaches zero
+  lastTickSec: 99,    // last whole second that played the low-time beep
   floodFail: false,   // true when every lever still needed has gone under water
   loseReason: 'time', // 'time' or 'flood' (set when the lose screen opens)
   timerPaused: false, // true while the tutorial is teaching the first bridge
@@ -23,6 +24,15 @@ const game = {
   stars: 0,           // 1 to 3, set when the level is won
   toast: { text: '', life: 0 }
 };
+
+// ---------- Sound helpers ----------
+// sound.js provides window.Sound. These wrappers keep the game working even if it is missing.
+function snd(name, arg) {
+  if (window.Sound) window.Sound.play(name, arg);
+}
+function sound(fn, a) {
+  if (window.Sound && window.Sound[fn]) window.Sound[fn](a);
+}
 
 // ---------- Layout (reused by later phases) ----------
 const LAYOUT = {
@@ -118,6 +128,9 @@ window.addEventListener('keydown', e => {
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Tab'].includes(e.code)) {
     e.preventDefault();
   }
+  // M mutes and unmutes the sound everywhere
+  if (e.code === 'KeyM' && !e.repeat) sound('toggleMute');
+
   if (!input.keys[e.code]) input.pressed[e.code] = true;
   input.keys[e.code] = true;
 });
@@ -554,6 +567,7 @@ function drawScreenFx() {
 function bridgeFx(b) {
   const cx = b.x + b.w / 2;
   const cy = b.y + b.h / 2;
+  snd('bridge');
   addRing(cx, cy, '125, 255, 154', b.w * 0.7, 0.6, 4);
   addRing(cx, cy, '255, 255, 255', b.w * 0.45, 0.4, 2);
   spawnSparkles(b.x, b.y, b.w, b.h, 28, '#9dffb4', true);
@@ -578,6 +592,8 @@ function makePolariscope(x, y, targetDeg) {
     powered: true,                  // false when the lamp has no power (levers, Level 2)
     crusted: false,                 // true while a slag crust is jamming this filter
     inZone: false,                  // true while align is above CONFIG.zone, lit and not crusted
+    wasInZone: false,               // used to play a chime the moment the zone is reached
+    lastTick: 0,                    // angle of the last rotation click sound
     dragging: false,
     dragStartAngle: 0,
     dragStartFilter: 0
@@ -660,6 +676,12 @@ function updatePolariscopes(dt) {
     p.angle = ((p.angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     p.align = computeAlign(p);
     p.inZone = p.powered && !p.crusted && p.align >= CONFIG.zone;
+
+    // a soft click every few degrees of rotation; the pitch rises as the angle improves
+    if (Math.abs(angleDiff(p.angle, p.lastTick)) > 0.17) {
+      if (game.state === 'playing') snd('tick', p.align);
+      p.lastTick = p.angle;
+    }
   }
 }
 
@@ -1015,7 +1037,8 @@ const water = {
   step: 0,             // how many rises have happened
   timer: 10,           // seconds until the next rise
   level: 0,            // current water height in pixels (eased)
-  target: 0            // height the water is rising toward
+  target: 0,           // height the water is rising toward
+  beepSec: 99          // last countdown second that played a warning beep
 };
 
 const steam = [];      // little white puffs where water meets hot slag
@@ -1030,12 +1053,19 @@ function resetWater() {
   water.timer = water.interval;
   water.level = 0;
   water.target = 0;
+  water.beepSec = 99;
   steam.length = 0;
 }
 
 // y position of the water surface (smaller y = higher up the screen)
 function waterSurfaceY() {
   return LAYOUT.floorY - water.level;
+}
+
+// how high the tide is, 0 to 1 (drives the water ambience and the music tension)
+function waterFraction() {
+  if (!water.enabled || water.maxSteps === 0) return 0;
+  return Math.min(1, water.level / (water.maxSteps * water.stepH));
 }
 
 function updateWater(dt) {
@@ -1045,11 +1075,21 @@ function updateWater(dt) {
   if (!game.timerPaused && !game.complete && !game.timeUp) {
     if (water.step < water.maxSteps) {
       water.timer -= dt;
+
+      // beep once a second during the last three seconds
+      const sec = Math.ceil(water.timer);
+      if (sec >= 1 && sec <= 3 && sec !== water.beepSec) {
+        snd('warnBeep');
+        water.beepSec = sec;
+      }
+
       if (water.timer <= 0) {
         water.step++;
         water.target = water.step * water.stepH;
         water.timer += water.interval;
+        water.beepSec = 99;
         showToast('The water is rising!');
+        snd('rise');
 
         // surge: rumble, flash and droplets thrown up along the new surface
         addShake(3.5);
@@ -1207,11 +1247,12 @@ function setupLevers() {
 function pullLever(i) {
   const L = levers[i];
   if (!L) return;
-  if (bridges[i].done) { showToast('Bridge #' + (i + 1) + ' is already done'); return; }
-  if (L.submerged) { showToast('Lever #' + (i + 1) + ' is underwater!'); return; }
+  if (bridges[i].done) { showToast('Bridge #' + (i + 1) + ' is already done'); snd('denied'); return; }
+  if (L.submerged) { showToast('Lever #' + (i + 1) + ' is underwater!'); snd('denied'); return; }
   L.power = 1;
 
   // little spark burst and ring at the handle
+  snd('pull');
   addRing(L.x + 10, L.y - 6, '125, 255, 154', 26, 0.35, 2);
   burstSparks(L.x + 10, L.y - 6, 7);
 }
@@ -1246,6 +1287,7 @@ function updateLevers(dt) {
     const under = waterSurfaceY() <= L.y;
     if (under && !L.submerged) {
       L.submerged = true;
+      snd('drown');
       burstSparks(L.x, L.y, 16);
       spawnSplash(L.x, waterSurfaceY(), 8);
       addRing(L.x, L.y, '160, 220, 255', 40, 0.5, 2);
@@ -1372,6 +1414,7 @@ function kickFilter(p, minRad, maxRad) {
   const sign = Math.random() < 0.5 ? -1 : 1;
   p.angle = (p.angle + sign * (minRad + Math.random() * (maxRad - minRad)) + Math.PI * 4) % (Math.PI * 2);
   p.dragging = false;
+  p.lastTick = p.angle;                      // no rotation clicks for a knock
 }
 
 // where the falling glob is, 0..1 of its fall (null before it starts falling)
@@ -1412,8 +1455,11 @@ function spawnCrust() {
     hp: crustCfg.hp,
     lastAngle: 0,
     hit: 0,                 // flashes while the player is wearing it down
+    chipCool: 0,            // pause between chip sounds
+    globSnd: false,         // has the falling-glob sound played yet
     shape
   });
+  snd('crustWarn');
   showToast('Slag crust forming on #' + (node + 1) + '!');
 }
 
@@ -1444,16 +1490,20 @@ function updateCrusts(dt) {
 
     c.t += dt;
     c.hit = Math.max(0, c.hit - dt * 4);
+    c.chipCool = Math.max(0, c.chipCool - dt);
 
     if (c.state === 'warn') {
       // a trail of embers follows the falling glob
       const u = globProgress(c);
-      if (u !== null && Math.random() < 0.8) {
-        addParticle({
-          x: p.x + (Math.random() - 0.5) * 6, y: globY(u, p),
-          vx: (Math.random() - 0.5) * 20, vy: (Math.random() - 0.5) * 20,
-          life: 0.4, size: 2, color: '#ffb347', add: true, round: true
-        });
+      if (u !== null) {
+        if (!c.globSnd) { c.globSnd = true; snd('globFall'); }
+        if (Math.random() < 0.8) {
+          addParticle({
+            x: p.x + (Math.random() - 0.5) * 6, y: globY(u, p),
+            vx: (Math.random() - 0.5) * 20, vy: (Math.random() - 0.5) * 20,
+            life: 0.4, size: 2, color: '#ffb347', add: true, round: true
+          });
+        }
       }
 
       if (c.t >= crustCfg.warn) {
@@ -1463,6 +1513,7 @@ function updateCrusts(dt) {
         kickFilter(p, 1.0, 2.2);
         c.lastAngle = p.angle;
         p.crusted = true;
+        snd('crustLand');
         burstSparks(p.x, p.y, 14);
         spawnDebris(p.x, p.y - 10, 18, 0);
         addRing(p.x, p.y, '255, 150, 50', 74, 0.5, 4);
@@ -1477,6 +1528,7 @@ function updateCrusts(dt) {
       if (d > 0.002) {
         c.hp -= d;
         c.hit = 1;
+        if (c.chipCool <= 0) { snd('chip'); c.chipCool = 0.09; }
         // chips fly off while it is being worn down
         if (Math.random() < 0.5) spawnDebris(p.x, p.y, 1, Math.min(1, c.t / crustCfg.life));
       }
@@ -1484,6 +1536,7 @@ function updateCrusts(dt) {
       if (c.hp <= 0) {
         // cracked: it falls away in pieces and knocks the filter off its angle again
         const cooled = Math.min(1, c.t / crustCfg.life);
+        snd('crack');
         spawnDebris(p.x, p.y, 28, cooled);
         burstSparks(p.x, p.y, 10);
         addRing(p.x, p.y, '255, 220, 150', 80, 0.5, 3);
@@ -1496,6 +1549,7 @@ function updateCrusts(dt) {
       } else if (c.t >= crustCfg.life) {
         // hardened: time penalty, grey dust and another knock
         game.timeLeft -= crustCfg.penalty;
+        snd('harden');
         spawnDebris(p.x, p.y, 16, 1);
         addRing(p.x, p.y, '255, 90, 70', 70, 0.5, 3);
         addShake(4);
@@ -1900,6 +1954,16 @@ function drawHUD() {
   }
 }
 
+// small speaker label in the bottom-left corner (M toggles it)
+function drawSoundIndicator() {
+  const muted = !!(window.Sound && window.Sound.muted);
+  const missing = !window.Sound;
+  ctx.font = '11px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = muted || missing ? '#b8584a' : '#8a6a50';
+  ctx.fillText(missing ? 'SOUND N/A' : (muted ? 'SOUND OFF [M]' : 'SOUND ON [M]'), 12, game.height - 14);
+}
+
 // ---------- Shared UI helpers ----------
 function drawButton(r, label, hover, color, active) {
   ctx.fillStyle = hover ? color.hover : color.base;
@@ -1946,6 +2010,7 @@ function loadLevel(n) {
   game.timeLimit = L.timeLimit;
   game.timeLeft = L.timeLimit;
   game.timeUp = false;
+  game.lastTickSec = 99;
   game.floodFail = false;
   game.loseReason = 'time';
   game.complete = false;
@@ -1992,6 +2057,8 @@ function startGame(level) {
   loadLevel(game.level);
   game.state = 'playing';
   canvas.style.cursor = 'default';
+  snd('start');
+  sound('musicStart', game.level);
   showToast('Level ' + game.level + ': ' + game.levelData.name);
 }
 
@@ -1999,19 +2066,25 @@ function goToMenu() {
   game.state = 'menu';
   loadLevel(game.level);
   canvas.style.cursor = 'default';
+  sound('musicStop');
+  sound('setCharge', 0);
 }
 
 // switch to the win or lose screen
 function endGame(won) {
   game.state = won ? 'win' : 'lose';
   game.stateTime = 0;
+  sound('musicStop');
+  sound('setCharge', 0);
   if (won) {
     const ratio = game.timeLeft / game.timeLimit;
     game.stars = ratio >= 0.5 ? 3 : (ratio >= 0.25 ? 2 : 1);
+    snd('win');
     spawnConfetti();
     addFlash('255, 240, 180', 0.18);
   } else {
     game.loseReason = game.floodFail && !game.timeUp ? 'flood' : 'time';
+    snd(game.loseReason === 'flood' ? 'flood' : 'lose');
     addShake(5);
     addFlash('255, 50, 30', 0.25);
   }
@@ -2028,13 +2101,42 @@ function updateMenu(dt) {
   if (hoverIdx >= 0 && game.level !== hoverIdx + 1) game.level = hoverIdx + 1;
 
   // left / right arrows change the selected level
-  if (wasPressed('ArrowLeft')) game.level = Math.max(1, game.level - 1);
-  if (wasPressed('ArrowRight')) game.level = Math.min(LEVELS.length, game.level + 1);
+  if (wasPressed('ArrowLeft')) { game.level = Math.max(1, game.level - 1); snd('ui'); }
+  if (wasPressed('ArrowRight')) { game.level = Math.min(LEVELS.length, game.level + 1); snd('ui'); }
 
   if (input.mouse.clicked && hoverIdx >= 0) startGame(hoverIdx + 1);
   else if (wasPressed('Digit1')) startGame(1);
   else if (wasPressed('Digit2')) startGame(2);
   else if (wasPressed('Enter', 'Space')) startGame(game.level);
+}
+
+// sounds and music that follow what is happening on screen
+function updateSoundTriggers(dt) {
+  // chime the moment a filter reaches its zone
+  for (const p of polariscopes) {
+    if (p.inZone && !p.wasInZone) snd('zone');
+    p.wasInZone = p.inZone;
+  }
+
+  // charge hum rises with the best bridge progress among lit filters
+  let charge = 0;
+  for (const b of bridges) {
+    if (!b.done && polariscopes[b.source].inZone) charge = Math.max(charge, b.progress);
+  }
+  sound('setCharge', charge);
+
+  // music gets faster as time runs short or the water climbs
+  const timeTension = game.timeLeft < 20 && !game.timerPaused ? 1 - game.timeLeft / 20 : 0;
+  sound('setIntensity', Math.max(timeTension, waterFraction() * 0.6));
+
+  // a beep every second during the last ten seconds
+  if (!game.timerPaused && !game.complete && !game.timeUp && game.timeLeft > 0 && game.timeLeft <= 10) {
+    const s = Math.ceil(game.timeLeft);
+    if (s !== game.lastTickSec) {
+      snd('lowTick');
+      game.lastTickSec = s;
+    }
+  }
 }
 
 function updatePlaying(dt) {
@@ -2052,6 +2154,7 @@ function updatePlaying(dt) {
   updateBridges(dt);
   updateTutorial(dt);
   updateHUD(dt);
+  updateSoundTriggers(dt);
 
   // pointer cursor when hovering a lever
   let overLever = false;
@@ -2077,7 +2180,8 @@ function updateEnd(dt) {
 
   if ((input.mouse.clicked && overRect(endButtons.retry)) || wasPressed('KeyR', 'Enter', 'Space')) {
     startGame();
-  } else if ((input.mouse.clicked && overRect(endButtons.menu)) || wasPressed('Escape', 'KeyM')) {
+  } else if ((input.mouse.clicked && overRect(endButtons.menu)) || wasPressed('Escape')) {
+    snd('ui');
     goToMenu();
   }
 }
@@ -2117,7 +2221,7 @@ function drawMenu() {
   }
   ctx.fillStyle = '#8a6a50';
   ctx.font = '13px monospace';
-  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: number keys, Tab, Q, E', W / 2, 300);
+  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: number keys, Tab, Q, E     Sound: M', W / 2, 300);
 
   // level buttons (the selected level has a white border)
   for (let i = 0; i < levelButtons.length; i++) {
@@ -2217,7 +2321,7 @@ function drawEndScreen() {
   ctx.fillStyle = '#8a6a50';
   ctx.font = '12px monospace';
   ctx.textAlign = 'center';
-  ctx.fillText('R / Enter: ' + (won ? 'play again' : 'try again') + '     Esc / M: menu', W / 2, py + ph - 14);
+  ctx.fillText('R / Enter: ' + (won ? 'play again' : 'try again') + '     Esc: menu     M: sound', W / 2, py + ph - 14);
 
   ctx.textAlign = 'left';
   ctx.restore();
@@ -2234,6 +2338,7 @@ function update(dt) {
   updateBubbles(dt);
   updateSteam(dt);
   updateFx(dt);                             // particles, rings, shake, flash
+  sound('setWater', waterFraction());       // water ambience follows the tide
 
   endInputFrame();   // must stay LAST in update
 }
@@ -2356,6 +2461,7 @@ function draw() {
 
   if (game.state === 'menu') {
     drawMenu();
+    drawSoundIndicator();
     return;
   }
 
@@ -2365,6 +2471,7 @@ function draw() {
   drawIntroPanel();
 
   if (game.state === 'win' || game.state === 'lose') drawEndScreen();
+  drawSoundIndicator();
 }
 
 // ---------- Start ----------
