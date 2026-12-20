@@ -248,6 +248,319 @@ function updateBubbles(dt) {
   }
 }
 
+// ---------- Effects: particles, collisions, rings, shake, flash ----------
+// One shared particle system. Particles flagged "collide" bounce off the bridge decks,
+// splash into the water, sizzle out in the slag pool and settle on the floor.
+const MAX_PARTICLES = 700;
+const particles = [];
+const rings = [];                      // expanding shock rings
+const fx = { shake: 0, flashA: 0, flashColor: '255,255,255' };
+
+function clearFx() {
+  particles.length = 0;
+  rings.length = 0;
+  fx.shake = 0;
+  fx.flashA = 0;
+}
+
+function addShake(a) { fx.shake = Math.max(fx.shake, Math.min(a, 7)); }
+
+function addFlash(color, a) {
+  fx.flashColor = color;
+  fx.flashA = Math.max(fx.flashA, a);
+}
+
+function addParticle(o) {
+  if (particles.length >= MAX_PARTICLES) return;
+  const p = Object.assign({
+    vx: 0, vy: 0, life: 1, size: 2, color: '#ffffff',
+    grav: 0, drag: 0, collide: false, bounce: 0.4,
+    add: false, round: false, hot: false, bounces: 0
+  }, o);
+  p.max = p.life;
+  p.px = p.x;
+  p.py = p.y;
+  particles.push(p);
+}
+
+function addRing(x, y, color, maxR, life, width) {
+  rings.push({ x, y, color, maxR, life, max: life, width: width || 3 });
+}
+
+// hot sparks that fall and bounce
+function burstSparks(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 30 + Math.random() * 90;
+    addParticle({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
+      life: 0.5 + Math.random() * 0.6,
+      size: 2,
+      color: Math.random() < 0.5 ? '#ffe9a0' : '#ffb347',
+      grav: 260, collide: true, bounce: 0.35, add: true, hot: true
+    });
+  }
+}
+
+// chunky crust pieces; cooled 0 = glowing orange, 1 = cold grey
+function spawnDebris(x, y, count, cooled) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 60 + Math.random() * 170;
+    let color;
+    if (cooled > 0.5) {
+      const g = 70 + Math.floor(Math.random() * 50);
+      color = `rgb(${g}, ${g - 8}, ${g - 12})`;
+    } else {
+      color = Math.random() < 0.5 ? '#ff8a1f' : '#c8501a';
+    }
+    addParticle({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90,
+      life: 1.6 + Math.random() * 1.2,
+      size: 2.5 + Math.random() * 3.5,
+      color, grav: 480, collide: true, bounce: 0.4, hot: cooled <= 0.5
+    });
+  }
+}
+
+// glittering motes along a rectangle
+function spawnSparkles(x, y, w, h, count, color, strong) {
+  for (let i = 0; i < count; i++) {
+    addParticle({
+      x: x + Math.random() * w,
+      y: y + Math.random() * h,
+      vx: (Math.random() - 0.5) * 30,
+      vy: -(20 + Math.random() * (strong ? 90 : 40)),
+      life: 0.5 + Math.random() * 0.6,
+      size: 1.5 + Math.random() * 1.8,
+      color, add: true, round: true,
+      grav: strong ? 160 : 0, collide: !!strong, bounce: 0.3
+    });
+  }
+}
+
+// water droplets thrown up from the surface
+function spawnSplash(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    addParticle({
+      x: x + (Math.random() - 0.5) * 12, y,
+      vx: (Math.random() - 0.5) * 80,
+      vy: -(90 + Math.random() * 150),
+      life: 1.4,
+      size: 2 + Math.random() * 2,
+      color: '#bfe6ff', grav: 430, collide: true, bounce: 0.2, round: true
+    });
+  }
+}
+
+// celebration confetti that lands on the bridges
+function spawnConfetti() {
+  for (let i = 0; i < 80; i++) {
+    addParticle({
+      x: Math.random() * game.width,
+      y: -10 - Math.random() * 80,
+      vx: (Math.random() - 0.5) * 60,
+      vy: 40 + Math.random() * 80,
+      life: 3.5 + Math.random() * 2,
+      size: 3 + Math.random() * 3,
+      color: `hsl(${Math.floor(Math.random() * 360)}, 90%, 62%)`,
+      grav: 90, drag: 0.4, collide: true, bounce: 0.35
+    });
+  }
+}
+
+// a particle stops moving and fades soon after
+function settleParticle(p) {
+  p.vy = 0;
+  p.vx = 0;
+  p.grav = 0;
+  p.life = Math.min(p.life, 0.5);
+}
+
+// returns false when the collision destroys the particle
+function collideParticle(p) {
+  // water surface: splash away (hot bits make steam)
+  if (water.level > 1 && p.y >= waterSurfaceY()) {
+    if (p.hot) {
+      addParticle({
+        x: p.x, y: waterSurfaceY(),
+        vx: (Math.random() - 0.5) * 10, vy: -(15 + Math.random() * 15),
+        life: 0.6, size: 3 + Math.random() * 3,
+        color: 'rgba(230,240,255,0.5)', round: true
+      });
+    }
+    return false;
+  }
+
+  // bridge decks: land on top, bounce and settle
+  for (const b of bridges) {
+    if (p.x > b.x - 4 && p.x < b.x + b.w + 4 && p.vy > 0 && p.py <= b.y && p.y >= b.y) {
+      p.y = b.y - 1;
+      p.vy = -p.vy * p.bounce;
+      p.vx *= 0.7;
+      p.bounces++;
+      if (Math.abs(p.vy) < 30 || p.bounces > 3) settleParticle(p);
+      return true;
+    }
+  }
+
+  // slag pool: sizzle out (hot bits throw an ember)
+  const pl = LAYOUT.pool;
+  if (p.vy > 0 && p.y >= pl.y + 2 && p.x > pl.x && p.x < pl.x + pl.w) {
+    if (p.hot) {
+      addParticle({
+        x: p.x, y: pl.y, vx: (Math.random() - 0.5) * 20, vy: -(30 + Math.random() * 30),
+        life: 0.8, size: 1.5, color: '#ffb347', add: true, round: true
+      });
+    }
+    return false;
+  }
+
+  // floor (the strips beside the pool): bounce and settle
+  if (p.vy > 0 && p.y >= LAYOUT.floorY - 1) {
+    p.y = LAYOUT.floorY - 1;
+    p.vy = -p.vy * p.bounce;
+    p.vx *= 0.6;
+    p.bounces++;
+    if (Math.abs(p.vy) < 30 || p.bounces > 3) settleParticle(p);
+  }
+  return true;
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.px = p.x;
+    p.py = p.y;
+    p.vy += p.grav * dt;
+    if (p.drag) p.vx *= Math.max(0, 1 - p.drag * dt);
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+
+    if (p.life <= 0 || (p.collide && !collideParticle(p))) particles.splice(i, 1);
+  }
+}
+
+function updateRings(dt) {
+  for (let i = rings.length - 1; i >= 0; i--) {
+    rings[i].life -= dt;
+    if (rings[i].life <= 0) rings.splice(i, 1);
+  }
+}
+
+// ambient effects: pool embers, glow motes on lit filters, sparkles while a bridge charges
+function updateAmbientFx(dt) {
+  // embers drift up from the slag (stop once the water covers the pool)
+  if (water.level < LAYOUT.floorY - LAYOUT.pool.y - 2 && Math.random() < dt * 10) {
+    const pl = LAYOUT.pool;
+    addParticle({
+      x: pl.x + Math.random() * pl.w, y: pl.y + 2,
+      vx: (Math.random() - 0.5) * 14,
+      vy: -(25 + Math.random() * 45),
+      life: 1.4 + Math.random() * 1.4,
+      size: 1 + Math.random() * 2,
+      color: Math.random() < 0.5 ? '#ff9a3c' : '#ffd27a',
+      add: true, round: true, drag: 0.2
+    });
+  }
+
+  if (game.state !== 'playing') return;
+
+  // green motes rise off a filter that sits in its zone
+  for (const p of polariscopes) {
+    if (p.inZone && Math.random() < dt * 12) {
+      addParticle({
+        x: p.x + (Math.random() - 0.5) * p.r * 1.4,
+        y: p.y + (Math.random() - 0.5) * p.r * 1.4,
+        vy: -(18 + Math.random() * 20),
+        life: 0.8, size: 1.5 + Math.random() * 1.5,
+        color: '#7dff9a', add: true, round: true
+      });
+    }
+  }
+
+  // golden sparkles on a bridge that is charging up
+  for (const b of bridges) {
+    if (!b.done && b.progress > 0.02 && Math.random() < dt * 14 * b.progress) {
+      spawnSparkles(b.x, b.y, b.w, b.h, 1, '#ffd27a', false);
+    }
+  }
+}
+
+function updateFx(dt) {
+  fx.shake = Math.max(0, fx.shake - dt * 18);
+  fx.flashA = Math.max(0, fx.flashA - dt * 1.6);
+  updateParticles(dt);
+  updateRings(dt);
+  updateAmbientFx(dt);
+}
+
+function drawParticles() {
+  // normal particles first, then glowing (additive) ones on top
+  for (let pass = 0; pass < 2; pass++) {
+    ctx.globalCompositeOperation = pass === 0 ? 'source-over' : 'lighter';
+    for (const p of particles) {
+      if (p.add !== (pass === 1)) continue;
+      ctx.globalAlpha = Math.max(0, Math.min(1, p.life / (p.max * 0.5)));
+      ctx.fillStyle = p.color;
+      if (p.round) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+      }
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+}
+
+function drawRings() {
+  for (const r of rings) {
+    const t = r.life / r.max;                  // 1 -> 0
+    const radius = r.maxR * (1 - t * t);
+    ctx.strokeStyle = `rgba(${r.color}, ${t})`;
+    ctx.lineWidth = r.width * t + 0.5;
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+// full-screen flash and the red pulse when time is almost out
+function drawScreenFx() {
+  if (fx.flashA > 0.005) {
+    ctx.fillStyle = `rgba(${fx.flashColor}, ${Math.min(0.3, fx.flashA)})`;
+    ctx.fillRect(0, 0, game.width, game.height);
+  }
+
+  const dangerTime = game.state === 'playing' && !game.complete && !game.timerPaused && game.timeLeft < 15;
+  if (dangerTime) {
+    const a = 0.10 + 0.08 * Math.sin(game.time * 8);
+    const g = ctx.createRadialGradient(game.width / 2, game.height / 2, game.height * 0.4,
+                                       game.width / 2, game.height / 2, game.width * 0.62);
+    g.addColorStop(0, 'rgba(255, 40, 20, 0)');
+    g.addColorStop(1, `rgba(255, 40, 20, ${a * 2.2})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, game.width, game.height);
+  }
+}
+
+// effect bundle for a freshly highlighted bridge
+function bridgeFx(b) {
+  const cx = b.x + b.w / 2;
+  const cy = b.y + b.h / 2;
+  addRing(cx, cy, '125, 255, 154', b.w * 0.7, 0.6, 4);
+  addRing(cx, cy, '255, 255, 255', b.w * 0.45, 0.4, 2);
+  spawnSparkles(b.x, b.y, b.w, b.h, 28, '#9dffb4', true);
+  addShake(2.5);
+  addFlash('160, 255, 190', 0.12);
+}
+
 // ---------- Polariscopes (cross-filter mechanisms) ----------
 const FILTER_RADIUS = 38;
 const FILTER_SPEED = 2.4;          // radians per second (keyboard)
@@ -392,6 +705,18 @@ function drawPolariscope(p, index) {
   // fixed polarizer plate (does not rotate)
   ctx.fillStyle = '#6b5a4c';
   ctx.fillRect(p.x - 30, p.y - 32, 60, 6);
+
+  // soft green glow behind the ring while the filter sits in its zone
+  if (p.inZone) {
+    const pulse = 0.5 + 0.5 * Math.sin(game.time * 6);
+    const glow = ctx.createRadialGradient(p.x, p.y, p.r, p.x, p.y, p.r + 30);
+    glow.addColorStop(0, `rgba(125, 255, 154, ${0.28 + pulse * 0.15})`);
+    glow.addColorStop(1, 'rgba(125, 255, 154, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r + 30, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // outer ring of the cross-filter (turns green inside the zone)
   ctx.fillStyle = '#3a2a20';
@@ -554,6 +879,7 @@ function updateBridges(dt) {
       if (b.progress >= 1) {
         b.done = true;
         b.flash = 1;
+        bridgeFx(b);
         showToast('Bridge ' + b.id + ' highlighted!');
       }
     }
@@ -724,6 +1050,14 @@ function updateWater(dt) {
         water.target = water.step * water.stepH;
         water.timer += water.interval;
         showToast('The water is rising!');
+
+        // surge: rumble, flash and droplets thrown up along the new surface
+        addShake(3.5);
+        addFlash('120, 180, 255', 0.08);
+        const newSurface = LAYOUT.floorY - water.target;
+        for (let i = 0; i < 12; i++) {
+          spawnSplash(70 + Math.random() * 820, newSurface, 2);
+        }
       }
     }
   }
@@ -844,12 +1178,10 @@ function drawWaterGauge() {
 // A drowned lever cannot be pulled any more: finish its bridge before the lamp dies.
 const leverCfg = { enabled: false, powerTime: 9 };
 const levers = [];
-const sparks = [];
 
 function setupLevers() {
   const L = game.levelData;
   levers.length = 0;
-  sparks.length = 0;
   leverCfg.enabled = !!(L.hazards && L.hazards.levers && L.levers);
   if (!leverCfg.enabled) return;
 
@@ -872,20 +1204,16 @@ function setupLevers() {
   }
 }
 
-function burstSparks(x, y, count) {
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const sp = 30 + Math.random() * 70;
-    sparks.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30, life: 0.5 + Math.random() * 0.4 });
-  }
-}
-
 function pullLever(i) {
   const L = levers[i];
   if (!L) return;
   if (bridges[i].done) { showToast('Bridge #' + (i + 1) + ' is already done'); return; }
   if (L.submerged) { showToast('Lever #' + (i + 1) + ' is underwater!'); return; }
   L.power = 1;
+
+  // little spark burst and ring at the handle
+  addRing(L.x + 10, L.y - 6, '125, 255, 154', 26, 0.35, 2);
+  burstSparks(L.x + 10, L.y - 6, 7);
 }
 
 // is the next water rise going to drown this lever?
@@ -919,6 +1247,9 @@ function updateLevers(dt) {
     if (under && !L.submerged) {
       L.submerged = true;
       burstSparks(L.x, L.y, 16);
+      spawnSplash(L.x, waterSurfaceY(), 8);
+      addRing(L.x, L.y, '160, 220, 255', 40, 0.5, 2);
+      addShake(2);
       if (!bridges[i].done) showToast('Lever #' + (i + 1) + ' is underwater!');
     }
 
@@ -947,17 +1278,6 @@ function updateLevers(dt) {
       if (levers[i].submerged && levers[i].power <= 0) doomed++;
     }
     if (pending > 0 && doomed === pending) game.floodFail = true;
-  }
-}
-
-function updateSparks(dt) {
-  for (let i = sparks.length - 1; i >= 0; i--) {
-    const s = sparks[i];
-    s.x += s.vx * dt;
-    s.y += s.vy * dt;
-    s.vy += 160 * dt;
-    s.life -= dt;
-    if (s.life <= 0) sparks.splice(i, 1);
   }
 }
 
@@ -1028,23 +1348,15 @@ function drawLevers() {
   }
 }
 
-function drawSparks() {
-  for (const s of sparks) {
-    ctx.globalAlpha = Math.max(0, Math.min(1, s.life * 2));
-    ctx.fillStyle = '#ffe9a0';
-    ctx.fillRect(s.x - 1, s.y - 1, 2.5, 2.5);
-  }
-  ctx.globalAlpha = 1;
-}
-
 // ---------- Cooling slag crusts ----------
-// A crust forms on a filter: first a short warning, then it jams the filter.
-// While jammed, that bridge cannot progress and the filter is knocked to a new angle
-// (forced repositioning). Spinning the filter fast wears the crust down and cracks it.
-// If it is left alone it hardens and costs time. Cracking it knocks the filter again,
-// so the player has to re-aim.
+// A crust forms on a filter: first a short warning while a molten glob falls from the
+// ceiling, then it lands and jams the filter. While jammed, that bridge cannot progress
+// and the filter is knocked to a new angle (forced repositioning). Spinning the filter
+// fast wears the crust down and cracks it. If it is left alone it hardens and costs time.
+// Cracking it knocks the filter again, so the player has to re-aim.
 const crustCfg = { enabled: false, timer: 14, firstDelay: 14, interval: 18, warn: 2.5, life: 8, hp: 3.2, penalty: 3, maxActive: 2 };
 const crusts = [];
+const GLOB_FALL = 0.8;                       // seconds the molten glob takes to fall
 
 function setupCrusts() {
   const L = game.levelData;
@@ -1060,6 +1372,17 @@ function kickFilter(p, minRad, maxRad) {
   const sign = Math.random() < 0.5 ? -1 : 1;
   p.angle = (p.angle + sign * (minRad + Math.random() * (maxRad - minRad)) + Math.PI * 4) % (Math.PI * 2);
   p.dragging = false;
+}
+
+// where the falling glob is, 0..1 of its fall (null before it starts falling)
+function globProgress(c) {
+  const start = crustCfg.warn - GLOB_FALL;
+  if (c.t <= start) return null;
+  return Math.min(1, (c.t - start) / GLOB_FALL);
+}
+
+function globY(u, p) {
+  return lerp(LAYOUT.ceilingY + 12, p.y - 10, u * u);
 }
 
 function spawnCrust() {
@@ -1123,6 +1446,16 @@ function updateCrusts(dt) {
     c.hit = Math.max(0, c.hit - dt * 4);
 
     if (c.state === 'warn') {
+      // a trail of embers follows the falling glob
+      const u = globProgress(c);
+      if (u !== null && Math.random() < 0.8) {
+        addParticle({
+          x: p.x + (Math.random() - 0.5) * 6, y: globY(u, p),
+          vx: (Math.random() - 0.5) * 20, vy: (Math.random() - 0.5) * 20,
+          life: 0.4, size: 2, color: '#ffb347', add: true, round: true
+        });
+      }
+
       if (c.t >= crustCfg.warn) {
         // the crust lands: jam the filter and knock it to a new angle
         c.state = 'active';
@@ -1131,6 +1464,10 @@ function updateCrusts(dt) {
         c.lastAngle = p.angle;
         p.crusted = true;
         burstSparks(p.x, p.y, 14);
+        spawnDebris(p.x, p.y - 10, 18, 0);
+        addRing(p.x, p.y, '255, 150, 50', 74, 0.5, 4);
+        addShake(5);
+        addFlash('255, 140, 40', 0.22);
         showToast('Crust jammed #' + (c.node + 1) + '! Spin the filter!');
       }
     } else {
@@ -1140,18 +1477,29 @@ function updateCrusts(dt) {
       if (d > 0.002) {
         c.hp -= d;
         c.hit = 1;
+        // chips fly off while it is being worn down
+        if (Math.random() < 0.5) spawnDebris(p.x, p.y, 1, Math.min(1, c.t / crustCfg.life));
       }
 
       if (c.hp <= 0) {
-        // cracked: it falls away and knocks the filter off its angle again
-        burstSparks(p.x, p.y, 26);
+        // cracked: it falls away in pieces and knocks the filter off its angle again
+        const cooled = Math.min(1, c.t / crustCfg.life);
+        spawnDebris(p.x, p.y, 28, cooled);
+        burstSparks(p.x, p.y, 10);
+        addRing(p.x, p.y, '255, 220, 150', 80, 0.5, 3);
+        addShake(3.5);
+        addFlash('255, 220, 160', 0.12);
         kickFilter(p, 0.4, 0.9);
         p.crusted = false;
         crusts.splice(i, 1);
         showToast('Crust cracked! Re-aim #' + (c.node + 1));
       } else if (c.t >= crustCfg.life) {
-        // hardened: time penalty and another knock
+        // hardened: time penalty, grey dust and another knock
         game.timeLeft -= crustCfg.penalty;
+        spawnDebris(p.x, p.y, 16, 1);
+        addRing(p.x, p.y, '255, 90, 70', 70, 0.5, 3);
+        addShake(4);
+        addFlash('255, 60, 40', 0.2);
         kickFilter(p, 1.0, 2.2);
         p.crusted = false;
         crusts.splice(i, 1);
@@ -1179,6 +1527,26 @@ function drawCrusts() {
       ctx.fillStyle = pulse > 0.5 ? '#ff9a3c' : '#ffd27a';
       ctx.fillText('CRUST FORMING', p.x, p.y + p.r + 76);
       ctx.textAlign = 'left';
+
+      // the molten glob falling from the ceiling toward the filter
+      const u = globProgress(c);
+      if (u !== null) {
+        const gy = globY(u, p);
+        const tail = ctx.createLinearGradient(0, gy - 40, 0, gy);
+        tail.addColorStop(0, 'rgba(255, 140, 40, 0)');
+        tail.addColorStop(1, 'rgba(255, 170, 60, 0.7)');
+        ctx.fillStyle = tail;
+        ctx.fillRect(p.x - 4, gy - 40, 8, 40);
+
+        const glow = ctx.createRadialGradient(p.x, gy, 1, p.x, gy, 14);
+        glow.addColorStop(0, '#fff2b0');
+        glow.addColorStop(0.4, '#ff9a3c');
+        glow.addColorStop(1, 'rgba(255, 100, 20, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(p.x, gy, 14, 0, Math.PI * 2);
+        ctx.fill();
+      }
       continue;
     }
 
@@ -1597,6 +1965,7 @@ function loadLevel(n) {
   resetWater();
   setupLevers();
   setupCrusts();
+  clearFx();
 }
 
 // ---------- Game states ----------
@@ -1639,8 +2008,12 @@ function endGame(won) {
   if (won) {
     const ratio = game.timeLeft / game.timeLimit;
     game.stars = ratio >= 0.5 ? 3 : (ratio >= 0.25 ? 2 : 1);
+    spawnConfetti();
+    addFlash('255, 240, 180', 0.18);
   } else {
     game.loseReason = game.floodFail && !game.timeUp ? 'flood' : 'time';
+    addShake(5);
+    addFlash('255, 50, 30', 0.25);
   }
 }
 
@@ -1860,7 +2233,7 @@ function update(dt) {
 
   updateBubbles(dt);
   updateSteam(dt);
-  updateSparks(dt);
+  updateFx(dt);                             // particles, rings, shake, flash
 
   endInputFrame();   // must stay LAST in update
 }
@@ -1960,6 +2333,12 @@ function drawSlagPool() {
 // ---------- Draw ----------
 function draw() {
   ctx.clearRect(0, 0, game.width, game.height);
+
+  // the whole hall shakes; the HUD and menus stay steady
+  ctx.save();
+  if (fx.shake > 0.15) {
+    ctx.translate((Math.random() - 0.5) * 2 * fx.shake, (Math.random() - 0.5) * 2 * fx.shake);
+  }
   drawBackground();
   drawCeiling();
   drawFloor();
@@ -1967,9 +2346,13 @@ function draw() {
   drawBridges();
   drawLevers();           // before the water so drowned levers look submerged
   drawWater();            // in front of the pool, supports and levers, behind the filters
-  drawSparks();
   drawPolariscopes();
   drawCrusts();           // on top of the filters they jam
+  drawParticles();        // sparks, debris, droplets, embers and confetti
+  drawRings();
+  ctx.restore();
+
+  drawScreenFx();         // flash and the red low-time pulse
 
   if (game.state === 'menu') {
     drawMenu();
