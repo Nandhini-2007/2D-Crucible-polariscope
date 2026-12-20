@@ -1,2489 +1,1417 @@
+'use strict';
+/* ==========================================================================
+   CRUCIBLE POLARISCOPE  (G1112)
+   Single-screen 2D HTML5 Canvas game.  Phases 1-13 in one file.
+   Each phase has its own banner so you can see (and commit) it separately.
+   ========================================================================== */
+
+/* ===== PHASE 1: Project setup + game loop ================================ */
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const W = canvas.width;   // 960
+const H = canvas.height;  // 600
+const FLOOR_Y = 560;
+const TAU = Math.PI * 2;
+const FALLOFF = 40;       // degrees: how far away the stress lines start to glow
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const rad = (d) => (d * Math.PI) / 180;
+const norm360 = (a) => ((a % 360) + 360) % 360;
+// The cross-filter looks identical every 90 degrees, so matching is mod 90.
+function angDist90(a, b) {
+  const d = (((a - b) % 90) + 90) % 90;
+  return Math.min(d, 90 - d);
+}
+function shortestDelta(from, to) {
+  return ((to - from + 540) % 360) - 180;
+}
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
 
 const game = {
-  state: 'menu',      // menu | playing | win | lose
-  level: 1,           // current / selected level number (1-based)
-  levelData: null,    // the active entry from LEVELS (set by loadLevel)
-  time: 0,            // total running time (used for animation)
-  stateTime: 0,       // seconds spent in the current win / lose screen
-  introTime: 0,       // seconds since the level started (drives the hazard intro panel)
-  width: canvas.width,
-  height: canvas.height,
-  bridgesDone: 0,
-  bridgesTotal: 0,
-  complete: false,    // true when every bridge is highlighted
-  timeLimit: 90,      // seconds allowed for this level (set by loadLevel)
-  timeLeft: 90,       // countdown shown in the HUD
-  timeUp: false,      // true when the countdown reaches zero
-  lastTickSec: 99,    // last whole second that played the low-time beep
-  floodFail: false,   // true when every lever still needed has gone under water
-  loseReason: 'time', // 'time' or 'flood' (set when the lose screen opens)
-  timerPaused: false, // true while the tutorial is teaching the first bridge
-  endDelay: 0,        // short pause before the win / lose screen appears
-  stars: 0,           // 1 to 3, set when the level is won
-  toast: { text: '', life: 0 }
+  state: 'menu',      // 'menu' | 'ready' | 'play' | 'win' | 'lose'
+  levelIndex: 0,
+  level: null,
+  clock: 0,           // always-running animation clock
+  timeLeft: 0,
+  timeUsed: 0,
+  readyTimer: 0,
+  selected: -1,       // index of the selected polariscope
+  loseReason: '',
 };
+const isPlaying = () => game.state === 'play';
 
-// ---------- Sound helpers ----------
-// sound.js provides window.Sound. These wrappers keep the game working even if it is missing.
-function snd(name, arg) {
-  if (window.Sound) window.Sound.play(name, arg);
-}
-function sound(fn, a) {
-  if (window.Sound && window.Sound[fn]) window.Sound[fn](a);
+let lastStamp = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastStamp) / 1000);
+  lastStamp = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
 }
 
-// ---------- Layout (reused by later phases) ----------
-const LAYOUT = {
-  ceilingY: 36,
-  floorY: 490,
-  pool: { x: 110, y: 438, w: 740, h: 52 },
-  nodeY: 175,          // height of every polariscope
-  bridgeY: 348,        // top of every bridge deck
-  bridgeH: 26,
-  bridgeW: 170         // set per level by loadLevel
-};
-
-// ---------- Highlight tuning (overwritten per level by loadLevel) ----------
-const CONFIG = {
-  zone: 0.93,          // align value needed to count as "in the zone" (~15 deg tolerance)
-  holdTime: 1.2,       // seconds to hold the angle to finish a bridge
-  drainTime: 2.4       // seconds for progress to fall back to zero when you drift away
-};
-
-// ---------- Level data ----------
-// Everything that makes a level different lives here.
-// nodes:   one polariscope + bridge pair each. x = position, target = best filter angle (degrees)
-// hints:   turns on the step-by-step tutorial
-// intro:   lines shown for the first seconds of a level (hazard briefing)
-// hazards: switches for water, levers and crusts
-// water:   interval = seconds between rises, stepH = pixels per rise, maxSteps = highest tide
-// levers:  powerTime = seconds a pulled lever keeps its lamp lit
-//          drownSteps = for each node, the water step at which its lever goes under
-// crusts:  firstDelay = seconds before the first crust, interval = seconds between crusts
-//          warn = seconds of warning, life = seconds before a crust hardens,
-//          hp = how much filter rotation (radians) cracks it, penalty = seconds lost if it hardens,
-//          maxActive = most crusts at once
+/* ===== PHASE 10: Level data system ======================================= */
+// target = stress angle (0-90 deg), tol = +/- window, hold = seconds to hold it
 const LEVELS = [
   {
-    id: 1,
     name: 'Guided Start',
-    desc: '3 bridges, calm hall, step-by-step hints',
-    timeLimit: 90,
-    zone: 0.93,
-    holdTime: 1.2,
-    drainTime: 2.4,
-    bridgeW: 170,
-    nodes: [
-      { x: 300, target: 50 },
-      { x: 480, target: 110 },
-      { x: 660, target: 20 }
+    subtitle: 'A calm corner of the smelting hall',
+    tips: [
+      'Rotate each cross-filter until the stress lines glow.',
+      'No water and no levers here - just learn the controls.',
     ],
-    hints: true,
-    intro: null,
-    hazards: { water: false, levers: false, crusts: false },
-    water: null,
-    levers: null,
-    crusts: null
+    timeLimit: 90,
+    tutorial: true,
+    water: { enabled: false },
+    levers: { enabled: false },
+    bridges: [
+      { x: 100, y: 390, w: 300, support: 'pillar', target: 27, tol: 16, hold: 0.8 },
+      { x: 560, y: 270, w: 300, support: 'hanger', target: 63, tol: 16, hold: 0.8 },
+    ],
   },
   {
-    id: 2,
-    name: 'Foundry Floor',
-    desc: '5 bridges, rising water, levers and slag crusts',
-    timeLimit: 90,
-    zone: 0.94,
-    holdTime: 1.4,
-    drainTime: 2.2,
-    bridgeW: 110,
-    nodes: [
-      { x: 240, target: 35 },
-      { x: 360, target: 140 },
-      { x: 480, target: 80 },
-      { x: 600, target: 160 },
-      { x: 720, target: 10 }
+    name: 'Quench Hall',
+    subtitle: 'The water rises every 10 seconds',
+    tips: [
+      'Pull a lever (keys 1-4, Space, or click) to power its lamp.',
+      'The lowest lever drowns first - light bridge 1 first!',
+      'Cooling slag knocks the filter off-angle and makes it drift - re-aim fast!',
+      'Once it hardens into a crust, chip it off (click or X).',
     ],
-    hints: false,
-    intro: [
-      'Pull a lever (F, Space or click) to power each lamp.',
-      'Rising water drowns a lever every 10 seconds. Watch the red "!".',
-      'A slag crust jams a filter: spin it fast to crack it, then re-aim.'
+    timeLimit: 60,
+    tutorial: false,
+    water: { enabled: true, startY: 585, step: 40, interval: 10, speed: 80 },
+    crusts: { enabled: true, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2 },
+    levers: {
+      enabled: true,
+      warnTime: 3,
+      xs: [200, 760, 380, 580],
+      bases: [530, 490, 450, 410],
+    },
+    bridges: [
+      { x: 70,  y: 350, w: 260, support: 'pillar', target: 18, tol: 12, hold: 0.7 },
+      { x: 630, y: 350, w: 260, support: 'pillar', target: 62, tol: 12, hold: 0.7 },
+      { x: 70,  y: 200, w: 260, support: 'hanger', target: 41, tol: 12, hold: 0.7 },
+      { x: 630, y: 200, w: 260, support: 'hanger', target: 78, tol: 12, hold: 0.7 },
     ],
-    hazards: { water: true, levers: true, crusts: true },
-    water: { interval: 10, stepH: 12, maxSteps: 7 },
-    levers: { powerTime: 10, drownSteps: [5, 3, 6, 4, 7] },
-    crusts: { firstDelay: 14, interval: 18, warn: 2.5, life: 8, hp: 3.2, penalty: 3, maxActive: 2 }
-  }
+  },
 ];
 
-// ---------- Input ----------
+let bridges = [];
+
+function loadLevel(index, instant) {   // instant = skip the 3-2-1 countdown (Phase 19)
+  const L = LEVELS[index];
+  const rng = makeRng(1234 + index * 77);
+  game.levelIndex = index;
+  game.level = L;
+  game.timeLeft = L.timeLimit;
+  game.timeUsed = 0;
+  game.loseReason = '';
+  game.readyTimer = instant ? 0 : 3.0;
+  game.state = instant ? 'play' : 'ready';
+  game.resumeState = 'play';
+  game.selected = L.tutorial ? -1 : 0;
+  input.drag = null;
+  bridges = L.bridges.map((d, i) => createBridge(d, i, rng));
+  initWater(L.water);
+  initLevers(L.levers);
+  initCrusts(L.crusts);
+  initTutorial(L.tutorial);
+  initFX();
+}
+
+/* ===== PHASE 5: Transparent bridges + stress lines (data) ================ */
+function createBridge(d, id, rng) {
+  let start;
+  do { start = Math.floor(rng() * 360); } while (angDist90(start, d.target) < 25);
+  return {
+    id,
+    x: d.x, y: d.y, w: d.w, h: 30,
+    support: d.support,
+    target: d.target, tol: d.tol, hold: d.hold,
+    angle: start,            // current cross-filter angle (degrees)
+    shock: 0,                // Phase 15: thermal-shock flash timer
+    progress: 0,             // 0..1 highlight progress
+    done: false,
+    closeness: 0,            // 0..1 how near the filter is to the stress angle
+    powered: true,
+    locked: false,
+    seed: rng() * 100,
+    node: { x: d.x + d.w / 2, y: d.y - 62, r: 34 },
+  };
+}
+
+/* ===== PHASE 3: Input system (keyboard + mouse rotate) =================== */
 const input = {
-  keys: {},          // currently held keys
-  pressed: {},       // keys pressed this frame only
-  mouse: { x: 0, y: 0, down: false, clicked: false },
-  wheel: 0           // wheel delta this frame
+  keys: {},
+  mouse: { x: 0, y: 0, down: false },
+  drag: null,   // { i, offset }
 };
 
-window.addEventListener('keydown', e => {
-  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Tab'].includes(e.code)) {
-    e.preventDefault();
-  }
-  // M mutes and unmutes the sound everywhere
-  if (e.code === 'KeyM' && !e.repeat) sound('toggleMute');
-
-  if (!input.keys[e.code]) input.pressed[e.code] = true;
-  input.keys[e.code] = true;
-});
-
-window.addEventListener('keyup', e => {
-  input.keys[e.code] = false;
-});
-
-// convert screen mouse position to canvas coordinates (works when canvas is scaled)
-function updateMouse(e) {
+function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
-  input.mouse.x = (e.clientX - r.left) * (canvas.width / r.width);
-  input.mouse.y = (e.clientY - r.top) * (canvas.height / r.height);
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
 }
-
-canvas.addEventListener('mousemove', updateMouse);
-canvas.addEventListener('mousedown', e => {
-  updateMouse(e);
-  input.mouse.down = true;
-  input.mouse.clicked = true;
-});
-window.addEventListener('mouseup', () => { input.mouse.down = false; });
-
-canvas.addEventListener('wheel', e => {
-  e.preventDefault();
-  input.wheel += Math.sign(e.deltaY);
-}, { passive: false });
-
-// call once at the END of every update to clear one-frame flags
-function endInputFrame() {
-  input.pressed = {};
-  input.mouse.clicked = false;
-  input.wheel = 0;
+function mouseAngle(b, p) {
+  return (Math.atan2(p.y - b.node.y, p.x - b.node.x) * 180) / Math.PI;
 }
-
-// helpers
-function isHeld(...codes) { return codes.some(c => input.keys[c]); }
-function wasPressed(...codes) { return codes.some(c => input.pressed[c]); }
-
-// is the mouse inside a {x, y, w, h} rectangle?
-function overRect(r) {
-  const m = input.mouse;
-  return m.x >= r.x && m.x <= r.x + r.w && m.y >= r.y && m.y <= r.y + r.h;
-}
-
-// shortest signed difference between two angles (radians)
-function angleDiff(a, b) {
-  let d = (a - b) % (Math.PI * 2);
-  if (d > Math.PI) d -= Math.PI * 2;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return d;
-}
-
-function lerp(a, b, t) { return a + (b - a) * t; }
-
-// small seeded random generator so each bridge always gets the same stress pattern
-function seededRandom(seed) {
-  return function () {
-    seed |= 0;
-    seed = (seed + 0x6D2B79F5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// ---------- Pre-rendered brick wall (drawn once for speed) ----------
-const wallCanvas = document.createElement('canvas');
-wallCanvas.width = game.width;
-wallCanvas.height = game.height;
-
-function buildWall() {
-  const w = wallCanvas.getContext('2d');
-
-  // base gradient: dark at top, warmer near the pool
-  const g = w.createLinearGradient(0, 0, 0, game.height);
-  g.addColorStop(0, '#1a110d');
-  g.addColorStop(1, '#3b2216');
-  w.fillStyle = g;
-  w.fillRect(0, 0, game.width, game.height);
-
-  // bricks
-  const bw = 64, bh = 28;
-  for (let row = 0; row * bh < game.height; row++) {
-    const offset = (row % 2) * (bw / 2);
-    for (let x = -bw; x < game.width + bw; x += bw) {
-      const shade = 20 + Math.floor(Math.random() * 14);
-      w.fillStyle = `rgb(${shade + 38}, ${shade + 18}, ${shade + 8})`;
-      w.globalAlpha = 0.35;
-      w.fillRect(x + offset + 1, row * bh + 1, bw - 2, bh - 2);
-    }
-  }
-  w.globalAlpha = 1;
-
-  // mortar lines
-  w.strokeStyle = 'rgba(0,0,0,0.45)';
-  w.lineWidth = 2;
-  for (let row = 0; row * bh < game.height; row++) {
-    w.beginPath();
-    w.moveTo(0, row * bh);
-    w.lineTo(game.width, row * bh);
-    w.stroke();
-  }
-}
-buildWall();
-
-// ---------- Slag bubbles ----------
-const bubbles = [];
-function spawnBubble() {
-  const p = LAYOUT.pool;
-  bubbles.push({
-    x: p.x + 10 + Math.random() * (p.w - 20),
-    y: p.y + p.h - 6,
-    r: 2 + Math.random() * 4,
-    vy: 14 + Math.random() * 18,
-    life: 1
-  });
-}
-
-function updateBubbles(dt) {
-  if (Math.random() < dt * 6) spawnBubble();
-
-  for (let i = bubbles.length - 1; i >= 0; i--) {
-    const b = bubbles[i];
-    b.y -= b.vy * dt;
-    b.life -= dt * 0.7;
-    if (b.life <= 0 || b.y < LAYOUT.pool.y) bubbles.splice(i, 1);
-  }
-}
-
-// ---------- Effects: particles, collisions, rings, shake, flash ----------
-// One shared particle system. Particles flagged "collide" bounce off the bridge decks,
-// splash into the water, sizzle out in the slag pool and settle on the floor.
-const MAX_PARTICLES = 700;
-const particles = [];
-const rings = [];                      // expanding shock rings
-const fx = { shake: 0, flashA: 0, flashColor: '255,255,255' };
-
-function clearFx() {
-  particles.length = 0;
-  rings.length = 0;
-  fx.shake = 0;
-  fx.flashA = 0;
-}
-
-function addShake(a) { fx.shake = Math.max(fx.shake, Math.min(a, 7)); }
-
-function addFlash(color, a) {
-  fx.flashColor = color;
-  fx.flashA = Math.max(fx.flashA, a);
-}
-
-function addParticle(o) {
-  if (particles.length >= MAX_PARTICLES) return;
-  const p = Object.assign({
-    vx: 0, vy: 0, life: 1, size: 2, color: '#ffffff',
-    grav: 0, drag: 0, collide: false, bounce: 0.4,
-    add: false, round: false, hot: false, bounces: 0
-  }, o);
-  p.max = p.life;
-  p.px = p.x;
-  p.py = p.y;
-  particles.push(p);
-}
-
-function addRing(x, y, color, maxR, life, width) {
-  rings.push({ x, y, color, maxR, life, max: life, width: width || 3 });
-}
-
-// hot sparks that fall and bounce
-function burstSparks(x, y, count) {
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const sp = 30 + Math.random() * 90;
-    addParticle({
-      x, y,
-      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
-      life: 0.5 + Math.random() * 0.6,
-      size: 2,
-      color: Math.random() < 0.5 ? '#ffe9a0' : '#ffb347',
-      grav: 260, collide: true, bounce: 0.35, add: true, hot: true
-    });
-  }
-}
-
-// chunky crust pieces; cooled 0 = glowing orange, 1 = cold grey
-function spawnDebris(x, y, count, cooled) {
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const sp = 60 + Math.random() * 170;
-    let color;
-    if (cooled > 0.5) {
-      const g = 70 + Math.floor(Math.random() * 50);
-      color = `rgb(${g}, ${g - 8}, ${g - 12})`;
-    } else {
-      color = Math.random() < 0.5 ? '#ff8a1f' : '#c8501a';
-    }
-    addParticle({
-      x, y,
-      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90,
-      life: 1.6 + Math.random() * 1.2,
-      size: 2.5 + Math.random() * 3.5,
-      color, grav: 480, collide: true, bounce: 0.4, hot: cooled <= 0.5
-    });
-  }
-}
-
-// glittering motes along a rectangle
-function spawnSparkles(x, y, w, h, count, color, strong) {
-  for (let i = 0; i < count; i++) {
-    addParticle({
-      x: x + Math.random() * w,
-      y: y + Math.random() * h,
-      vx: (Math.random() - 0.5) * 30,
-      vy: -(20 + Math.random() * (strong ? 90 : 40)),
-      life: 0.5 + Math.random() * 0.6,
-      size: 1.5 + Math.random() * 1.8,
-      color, add: true, round: true,
-      grav: strong ? 160 : 0, collide: !!strong, bounce: 0.3
-    });
-  }
-}
-
-// water droplets thrown up from the surface
-function spawnSplash(x, y, count) {
-  for (let i = 0; i < count; i++) {
-    addParticle({
-      x: x + (Math.random() - 0.5) * 12, y,
-      vx: (Math.random() - 0.5) * 80,
-      vy: -(90 + Math.random() * 150),
-      life: 1.4,
-      size: 2 + Math.random() * 2,
-      color: '#bfe6ff', grav: 430, collide: true, bounce: 0.2, round: true
-    });
-  }
-}
-
-// celebration confetti that lands on the bridges
-function spawnConfetti() {
-  for (let i = 0; i < 80; i++) {
-    addParticle({
-      x: Math.random() * game.width,
-      y: -10 - Math.random() * 80,
-      vx: (Math.random() - 0.5) * 60,
-      vy: 40 + Math.random() * 80,
-      life: 3.5 + Math.random() * 2,
-      size: 3 + Math.random() * 3,
-      color: `hsl(${Math.floor(Math.random() * 360)}, 90%, 62%)`,
-      grav: 90, drag: 0.4, collide: true, bounce: 0.35
-    });
-  }
-}
-
-// a particle stops moving and fades soon after
-function settleParticle(p) {
-  p.vy = 0;
-  p.vx = 0;
-  p.grav = 0;
-  p.life = Math.min(p.life, 0.5);
-}
-
-// returns false when the collision destroys the particle
-function collideParticle(p) {
-  // water surface: splash away (hot bits make steam)
-  if (water.level > 1 && p.y >= waterSurfaceY()) {
-    if (p.hot) {
-      addParticle({
-        x: p.x, y: waterSurfaceY(),
-        vx: (Math.random() - 0.5) * 10, vy: -(15 + Math.random() * 15),
-        life: 0.6, size: 3 + Math.random() * 3,
-        color: 'rgba(230,240,255,0.5)', round: true
-      });
-    }
-    return false;
-  }
-
-  // bridge decks: land on top, bounce and settle
+function nodeAt(x, y) {
   for (const b of bridges) {
-    if (p.x > b.x - 4 && p.x < b.x + b.w + 4 && p.vy > 0 && p.py <= b.y && p.y >= b.y) {
-      p.y = b.y - 1;
-      p.vy = -p.vy * p.bounce;
-      p.vx *= 0.7;
-      p.bounces++;
-      if (Math.abs(p.vy) < 30 || p.bounces > 3) settleParticle(p);
-      return true;
-    }
-  }
-
-  // slag pool: sizzle out (hot bits throw an ember)
-  const pl = LAYOUT.pool;
-  if (p.vy > 0 && p.y >= pl.y + 2 && p.x > pl.x && p.x < pl.x + pl.w) {
-    if (p.hot) {
-      addParticle({
-        x: p.x, y: pl.y, vx: (Math.random() - 0.5) * 20, vy: -(30 + Math.random() * 30),
-        life: 0.8, size: 1.5, color: '#ffb347', add: true, round: true
-      });
-    }
-    return false;
-  }
-
-  // floor (the strips beside the pool): bounce and settle
-  if (p.vy > 0 && p.y >= LAYOUT.floorY - 1) {
-    p.y = LAYOUT.floorY - 1;
-    p.vy = -p.vy * p.bounce;
-    p.vx *= 0.6;
-    p.bounces++;
-    if (Math.abs(p.vy) < 30 || p.bounces > 3) settleParticle(p);
-  }
-  return true;
-}
-
-function updateParticles(dt) {
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.px = p.x;
-    p.py = p.y;
-    p.vy += p.grav * dt;
-    if (p.drag) p.vx *= Math.max(0, 1 - p.drag * dt);
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.life -= dt;
-
-    if (p.life <= 0 || (p.collide && !collideParticle(p))) particles.splice(i, 1);
-  }
-}
-
-function updateRings(dt) {
-  for (let i = rings.length - 1; i >= 0; i--) {
-    rings[i].life -= dt;
-    if (rings[i].life <= 0) rings.splice(i, 1);
-  }
-}
-
-// ambient effects: pool embers, glow motes on lit filters, sparkles while a bridge charges
-function updateAmbientFx(dt) {
-  // embers drift up from the slag (stop once the water covers the pool)
-  if (water.level < LAYOUT.floorY - LAYOUT.pool.y - 2 && Math.random() < dt * 10) {
-    const pl = LAYOUT.pool;
-    addParticle({
-      x: pl.x + Math.random() * pl.w, y: pl.y + 2,
-      vx: (Math.random() - 0.5) * 14,
-      vy: -(25 + Math.random() * 45),
-      life: 1.4 + Math.random() * 1.4,
-      size: 1 + Math.random() * 2,
-      color: Math.random() < 0.5 ? '#ff9a3c' : '#ffd27a',
-      add: true, round: true, drag: 0.2
-    });
-  }
-
-  if (game.state !== 'playing') return;
-
-  // green motes rise off a filter that sits in its zone
-  for (const p of polariscopes) {
-    if (p.inZone && Math.random() < dt * 12) {
-      addParticle({
-        x: p.x + (Math.random() - 0.5) * p.r * 1.4,
-        y: p.y + (Math.random() - 0.5) * p.r * 1.4,
-        vy: -(18 + Math.random() * 20),
-        life: 0.8, size: 1.5 + Math.random() * 1.5,
-        color: '#7dff9a', add: true, round: true
-      });
-    }
-  }
-
-  // golden sparkles on a bridge that is charging up
-  for (const b of bridges) {
-    if (!b.done && b.progress > 0.02 && Math.random() < dt * 14 * b.progress) {
-      spawnSparkles(b.x, b.y, b.w, b.h, 1, '#ffd27a', false);
-    }
-  }
-}
-
-function updateFx(dt) {
-  fx.shake = Math.max(0, fx.shake - dt * 18);
-  fx.flashA = Math.max(0, fx.flashA - dt * 1.6);
-  updateParticles(dt);
-  updateRings(dt);
-  updateAmbientFx(dt);
-}
-
-function drawParticles() {
-  // normal particles first, then glowing (additive) ones on top
-  for (let pass = 0; pass < 2; pass++) {
-    ctx.globalCompositeOperation = pass === 0 ? 'source-over' : 'lighter';
-    for (const p of particles) {
-      if (p.add !== (pass === 1)) continue;
-      ctx.globalAlpha = Math.max(0, Math.min(1, p.life / (p.max * 0.5)));
-      ctx.fillStyle = p.color;
-      if (p.round) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
-      }
-    }
-  }
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.globalAlpha = 1;
-}
-
-function drawRings() {
-  for (const r of rings) {
-    const t = r.life / r.max;                  // 1 -> 0
-    const radius = r.maxR * (1 - t * t);
-    ctx.strokeStyle = `rgba(${r.color}, ${t})`;
-    ctx.lineWidth = r.width * t + 0.5;
-    ctx.beginPath();
-    ctx.arc(r.x, r.y, radius, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-}
-
-// full-screen flash and the red pulse when time is almost out
-function drawScreenFx() {
-  if (fx.flashA > 0.005) {
-    ctx.fillStyle = `rgba(${fx.flashColor}, ${Math.min(0.3, fx.flashA)})`;
-    ctx.fillRect(0, 0, game.width, game.height);
-  }
-
-  const dangerTime = game.state === 'playing' && !game.complete && !game.timerPaused && game.timeLeft < 15;
-  if (dangerTime) {
-    const a = 0.10 + 0.08 * Math.sin(game.time * 8);
-    const g = ctx.createRadialGradient(game.width / 2, game.height / 2, game.height * 0.4,
-                                       game.width / 2, game.height / 2, game.width * 0.62);
-    g.addColorStop(0, 'rgba(255, 40, 20, 0)');
-    g.addColorStop(1, `rgba(255, 40, 20, ${a * 2.2})`);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, game.width, game.height);
-  }
-}
-
-// effect bundle for a freshly highlighted bridge
-function bridgeFx(b) {
-  const cx = b.x + b.w / 2;
-  const cy = b.y + b.h / 2;
-  snd('bridge');
-  addRing(cx, cy, '125, 255, 154', b.w * 0.7, 0.6, 4);
-  addRing(cx, cy, '255, 255, 255', b.w * 0.45, 0.4, 2);
-  spawnSparkles(b.x, b.y, b.w, b.h, 28, '#9dffb4', true);
-  addShake(2.5);
-  addFlash('160, 255, 190', 0.12);
-}
-
-// ---------- Polariscopes (cross-filter mechanisms) ----------
-const FILTER_RADIUS = 38;
-const FILTER_SPEED = 2.4;          // radians per second (keyboard)
-
-const polariscopes = [];
-
-function makePolariscope(x, y, targetDeg) {
-  return {
-    id: polariscopes.length + 1,
-    x, y,
-    r: FILTER_RADIUS,
-    angle: 0,                       // current filter rotation (radians)
-    target: targetDeg * Math.PI / 180,
-    align: 0,                       // 0 = useless angle, 1 = perfect angle
-    powered: true,                  // false when the lamp has no power (levers, Level 2)
-    crusted: false,                 // true while a slag crust is jamming this filter
-    inZone: false,                  // true while align is above CONFIG.zone, lit and not crusted
-    wasInZone: false,               // used to play a chime the moment the zone is reached
-    lastTick: 0,                    // angle of the last rotation click sound
-    dragging: false,
-    dragStartAngle: 0,
-    dragStartFilter: 0
-  };
-}
-
-let selected = 0;                   // index of the active polariscope
-
-// build the polariscopes of the active level from its data
-function setupPolariscopes() {
-  polariscopes.length = 0;
-  for (const node of game.levelData.nodes) {
-    polariscopes.push(makePolariscope(node.x, LAYOUT.nodeY, node.target));
-  }
-  selected = 0;
-}
-
-// how close the filter is to its best angle: 1 = perfect, 0 = worst
-function computeAlign(p) {
-  const diff = angleDiff(p.angle, p.target);
-  const c = Math.cos(diff);            // period is 180 deg for polarizers
-  return c * c;
-}
-
-function polariscopeUnderMouse() {
-  for (let i = 0; i < polariscopes.length; i++) {
-    const p = polariscopes[i];
-    if (Math.hypot(input.mouse.x - p.x, input.mouse.y - p.y) <= p.r + 10) return i;
+    if (Math.hypot(x - b.node.x, y - b.node.y) <= b.node.r + 12) return b.id;
   }
   return -1;
 }
+function selectBridge(i, byPlayer) {
+  game.selected = i;
+  if (byPlayer) tut.selectedByPlayer = true;
+}
+function selectNext(dir) {
+  const n = bridges.length;
+  if (!n) return;
+  game.selected = game.selected < 0 ? (dir > 0 ? 0 : n - 1) : (game.selected + dir + n) % n;
+  tut.selectedByPlayer = true;
+}
+function rotateFilter(b, delta) {
+  if (b.done) return;
+  b.angle = norm360(b.angle + delta);
+  tut.rotated += Math.abs(delta);
+}
 
-function updatePolariscopes(dt) {
-  const n = polariscopes.length;
+function confirmAction() {
+  if (trans.phase === 'out') return;
+  if (game.state === 'menu') startLevel(0);
+  else if (game.state === 'ready') game.readyTimer = 0;
+  else if (game.state === 'win') {
+    if (game.levelIndex < LEVELS.length - 1) startLevel(game.levelIndex + 1);
+    else goMenu();
+  } else if (game.state === 'lose') restartLevel();
+}
 
-  // select with number keys (1 to 9) or Tab / Q / E
-  for (let i = 0; i < Math.min(n, 9); i++) {
-    if (wasPressed('Digit' + (i + 1))) selected = i;
+function onKeyPress(code) {
+  if (trans.phase === 'out') return;                 // ignore input while fading out
+  if (game.state === 'menu') {
+    if (code === 'Enter' || code === 'Digit1') startLevel(0);
+    else if (code === 'Digit2') startLevel(1);
+    return;
   }
-  if (wasPressed('Tab', 'KeyE')) selected = (selected + 1) % n;
-  if (wasPressed('KeyQ')) selected = (selected - 1 + n) % n;
-
-  const hover = polariscopeUnderMouse();
-
-  // click a filter: select it and start dragging
-  if (input.mouse.clicked && hover >= 0) {
-    selected = hover;
-    const p = polariscopes[hover];
-    p.dragging = true;
-    p.dragStartAngle = Math.atan2(input.mouse.y - p.y, input.mouse.x - p.x);
-    p.dragStartFilter = p.angle;
+  if (game.state === 'pause') {                      // Phase 19: pause menu keys
+    if (code === 'Escape' || code === 'KeyP' || code === 'Enter') resumeGame();
+    else if (code === 'KeyR') restartLevel();
+    else if (code === 'KeyM') goMenu();
+    return;
   }
-
-  for (let i = 0; i < n; i++) {
-    const p = polariscopes[i];
-
-    if (!input.mouse.down) p.dragging = false;
-
-    if (p.dragging) {
-      const current = Math.atan2(input.mouse.y - p.y, input.mouse.x - p.x);
-      p.angle = p.dragStartFilter + angleDiff(current, p.dragStartAngle);
-    }
-
-    // keyboard affects the selected filter
-    if (i === selected) {
-      if (isHeld('KeyA', 'ArrowLeft')) p.angle -= FILTER_SPEED * dt;
-      if (isHeld('KeyD', 'ArrowRight')) p.angle += FILTER_SPEED * dt;
-    }
+  if (code === 'KeyM') { goMenu(); return; }
+  if (code === 'KeyP' || code === 'Escape') {
+    if (game.state === 'play' || game.state === 'ready') pauseGame();
+    else if (code === 'Escape') goMenu();            // on win / lose screens
+    return;
   }
+  if (code === 'Enter') { confirmAction(); return; }
+  if (code === 'KeyR') { restartLevel(); return; }   // instant restart, no countdown
+  if (!isPlaying()) return;
 
-  // wheel: hovered filter first, otherwise the selected one
-  if (input.wheel !== 0) {
-    const t = hover >= 0 ? hover : selected;
-    polariscopes[t].angle += input.wheel * 0.12;
-    if (hover >= 0) selected = hover;
-  }
-
-  // keep angles small and compute alignment
-  for (const p of polariscopes) {
-    p.angle = ((p.angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-    p.align = computeAlign(p);
-    p.inZone = p.powered && !p.crusted && p.align >= CONFIG.zone;
-
-    // a soft click every few degrees of rotation; the pitch rises as the angle improves
-    if (Math.abs(angleDiff(p.angle, p.lastTick)) > 0.17) {
-      if (game.state === 'playing') snd('tick', p.align);
-      p.lastTick = p.angle;
+  if (code === 'KeyQ' || code === 'ArrowUp') selectNext(-1);
+  else if (code === 'KeyE' || code === 'Tab' || code === 'ArrowDown') selectNext(1);
+  else if (code === 'KeyX') chipCrust(bridges[game.selected]);
+  else if (code === 'Space') {
+    if (levers.enabled && game.selected >= 0) toggleLever(levers.list[game.selected]);
+  } else {
+    const m = /^Digit([1-9])$/.exec(code);
+    if (m && levers.enabled) {
+      const l = levers.list[Number(m[1]) - 1];
+      if (l) toggleLever(l);
     }
   }
 }
 
-function drawPolariscope(p, index) {
-  const isSel = index === selected;
-  const hover = game.state === 'playing' && polariscopeUnderMouse() === index;
-  const lit = p.powered && !p.crusted;            // lamp actually shining on the bridge
+window.addEventListener('keydown', (e) => {
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) e.preventDefault();
+  const wasDown = input.keys[e.code];
+  input.keys[e.code] = true;
+  if (!wasDown) onKeyPress(e.code);
+});
+window.addEventListener('keyup', (e) => { input.keys[e.code] = false; });
+window.addEventListener('blur', () => {
+  input.keys = {}; input.drag = null;
+  if (game.state === 'play') pauseGame();            // Phase 19: auto-pause when the tab loses focus
+});
 
-  // support chains from the ceiling
-  ctx.strokeStyle = '#4a3a30';
-  ctx.lineWidth = 3;
-  ctx.setLineDash([6, 4]);
-  ctx.beginPath();
-  ctx.moveTo(p.x, LAYOUT.ceilingY);
-  ctx.lineTo(p.x, p.y - 62);
-  ctx.stroke();
-  ctx.setLineDash([]);
+canvas.addEventListener('mousedown', (e) => {
+  const p = canvasPos(e);
+  input.mouse.x = p.x; input.mouse.y = p.y; input.mouse.down = true;
 
-  // light beam (brighter when well aligned, almost dark with no power or a crust)
-  const beamBottom = LAYOUT.bridgeY - 3;
-  const beamHalf = LAYOUT.bridgeW * 0.45;
-  const bright = lit ? 0.06 + p.align * 0.30 : 0.012;
-  const bg = ctx.createLinearGradient(0, p.y, 0, beamBottom);
-  bg.addColorStop(0, `rgba(255, 244, 210, ${bright + (lit ? 0.1 : 0.01)})`);
-  bg.addColorStop(1, `rgba(255, 244, 210, ${bright * 0.4})`);
-  ctx.fillStyle = bg;
-  ctx.beginPath();
-  ctx.moveTo(p.x - 24, p.y + 22);
-  ctx.lineTo(p.x + 24, p.y + 22);
-  ctx.lineTo(p.x + beamHalf, beamBottom);
-  ctx.lineTo(p.x - beamHalf, beamBottom);
-  ctx.closePath();
-  ctx.fill();
+  if (game.state === 'menu') {
+    for (const btn of menuButtons) {
+      if (p.x >= btn.x && p.x <= btn.x + btn.w && p.y >= btn.y && p.y <= btn.y + btn.h) { startLevel(btn.level); return; }
+    }
+    return;
+  }
+  if (game.state === 'pause') { pauseClick(p.x, p.y); return; }
+  if (game.state === 'win' || game.state === 'lose' || game.state === 'ready') { confirmAction(); return; }
+  if (!isPlaying()) return;
 
-  // lamp housing
-  ctx.fillStyle = '#2a1d16';
-  ctx.fillRect(p.x - 34, p.y - 62, 68, 26);
-  ctx.fillStyle = '#4a3326';
-  ctx.fillRect(p.x - 34, p.y - 62, 68, 4);
-  ctx.fillStyle = lit ? `rgba(255, 230, 160, ${0.6 + p.align * 0.4})` : 'rgba(90, 70, 60, 0.8)';
-  ctx.fillRect(p.x - 22, p.y - 40, 44, 5);
+  if (leverClick(p.x, p.y)) return;
+  if (crustClick(p.x, p.y)) return;
+  const i = nodeAt(p.x, p.y);
+  if (i >= 0) {
+    selectBridge(i, true);
+    const b = bridges[i];
+    if (!b.done) input.drag = { i, offset: b.angle - mouseAngle(b, p) };
+  }
+});
+window.addEventListener('mousemove', (e) => {
+  const p = canvasPos(e);
+  input.mouse.x = p.x; input.mouse.y = p.y;
+  if (input.drag && isPlaying()) {
+    const b = bridges[input.drag.i];
+    if (!b || b.done) { input.drag = null; return; }
+    if (Math.hypot(p.x - b.node.x, p.y - b.node.y) < 8) return; // too close to centre: angle is noisy
+    const next = norm360(mouseAngle(b, p) + input.drag.offset);
+    tut.rotated += Math.abs(shortestDelta(b.angle, next));
+    b.angle = next;
+  }
+});
+window.addEventListener('mouseup', () => { input.mouse.down = false; input.drag = null; });
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (!isPlaying()) return;
+  const b = bridges[game.selected];
+  if (!b || b.done) return;
+  const dir = Math.sign(e.deltaY || e.deltaX);
+  rotateFilter(b, dir * (e.shiftKey ? 1 : 4));
+}, { passive: false });
 
-  // fixed polarizer plate (does not rotate)
-  ctx.fillStyle = '#6b5a4c';
-  ctx.fillRect(p.x - 30, p.y - 32, 60, 6);
+function handleHeldKeys(dt) {
+  const b = bridges[game.selected];
+  if (!b || b.done) return;
+  const fine = input.keys.ShiftLeft || input.keys.ShiftRight;
+  const speed = fine ? 28 : 100; // degrees per second
+  let dir = 0;
+  if (input.keys.KeyA || input.keys.ArrowLeft) dir -= 1;
+  if (input.keys.KeyD || input.keys.ArrowRight) dir += 1;
+  if (dir) rotateFilter(b, dir * speed * dt);
+}
 
-  // soft green glow behind the ring while the filter sits in its zone
-  if (p.inZone) {
-    const pulse = 0.5 + 0.5 * Math.sin(game.time * 6);
-    const glow = ctx.createRadialGradient(p.x, p.y, p.r, p.x, p.y, p.r + 30);
-    glow.addColorStop(0, `rgba(125, 255, 154, ${0.28 + pulse * 0.15})`);
-    glow.addColorStop(1, 'rgba(125, 255, 154, 0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.r + 30, 0, Math.PI * 2);
-    ctx.fill();
+/* ===== PHASE 6: Highlight logic ========================================== */
+function isBridgeBlocked(b) {
+  // Phase 14: a hardened slag crust blocks the light on its bridge
+  return crusts.some((c) => c.bridge === b.id && c.state === 'hard');
+}
+
+function updateBridges(dt) {
+  for (const b of bridges) {
+    if (b.shock > 0) b.shock = Math.max(0, b.shock - dt);
+    const d = angDist90(b.angle, b.target);
+    b.closeness = clamp(1 - d / FALLOFF, 0, 1);
+    b.blocked = isBridgeBlocked(b);
+    b.powered = isBridgePowered(b.id) && !b.blocked;
+    b.locked = b.powered && d <= b.tol;
+    if (b.done) { b.progress = 1; continue; }
+    if (b.locked) b.progress = Math.min(1, b.progress + dt / b.hold);
+    else b.progress = Math.max(0, b.progress - dt / (b.hold * 2));
+    if (b.progress >= 1) { b.done = true; b.progress = 1; fxBridgeLit(b); }
+  }
+}
+
+/* ===== PHASE 12: Rising water ============================================ */
+const water = {
+  enabled: false, y: H + 40, targetY: H + 40,
+  step: 40, interval: 10, speed: 80, timer: 10, ticks: 0, flash: 0,
+};
+function initWater(cfg) {
+  if (!cfg || !cfg.enabled) {
+    Object.assign(water, { enabled: false, y: H + 40, targetY: H + 40, ticks: 0, flash: 0 });
+    return;
+  }
+  Object.assign(water, {
+    enabled: true, y: cfg.startY, targetY: cfg.startY,
+    step: cfg.step, interval: cfg.interval, speed: cfg.speed,
+    timer: cfg.interval, ticks: 0, flash: 0,
+  });
+}
+function updateWater(dt) {
+  if (!water.enabled) return;
+  water.timer -= dt;
+  if (water.timer <= 0) {            // every 10 seconds
+    water.timer += water.interval;
+    water.ticks++;
+    water.targetY -= water.step;
+    water.flash = 0.6;
+    fxWaterTick();
+  }
+  if (water.flash > 0) water.flash -= dt;
+  if (water.y > water.targetY) water.y = Math.max(water.targetY, water.y - water.speed * dt);
+}
+
+/* ===== PHASE 13: Lower control levers + 10-second submerge =============== */
+const levers = { enabled: false, list: [], warnTime: 3 };
+
+function initLevers(cfg) {
+  levers.list = [];
+  levers.enabled = !!(cfg && cfg.enabled);
+  if (!levers.enabled) return;
+  levers.warnTime = cfg.warnTime;
+  bridges.forEach((b, i) => {
+    levers.list.push({
+      id: i, bridge: i,
+      x: cfg.xs[i], y: cfg.bases[i],   // y = base of the lever (lower = drowns sooner)
+      w: 26, h: 54,
+      on: false, submerged: false,
+    });
+  });
+}
+function leverRect(l) { return { x: l.x - l.w / 2 - 6, y: l.y - l.h - 8, w: l.w + 12, h: l.h + 24 }; }
+function toggleLever(l) {
+  if (!l || l.submerged) return false;   // can't touch a drowned lever
+  l.on = !l.on;
+  fxLever(l);
+  if (l.on) selectBridge(l.bridge, false);
+  return true;
+}
+function leverClick(mx, my) {
+  if (!levers.enabled) return false;
+  for (const l of levers.list) {
+    const r = leverRect(l);
+    if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) return toggleLever(l);
+  }
+  return false;
+}
+// Phase 6 calls this: a bridge's lamp only works while its lever is on and dry.
+function isBridgePowered(i) {
+  if (!levers.enabled) return true;
+  const l = levers.list[i];
+  return !l || (l.on && !l.submerged);
+}
+function updateLevers() {
+  if (!levers.enabled) return;
+  for (const l of levers.list) {
+    if (!l.submerged && water.y < l.y - 14) {   // water covers the lever base
+      l.submerged = true;
+      l.on = false;                              // power lost
+      fxSubmerge(l);
+      if (!bridges[l.bridge].done && game.state === 'play') {
+        lose(`LEVER ${l.id + 1} DROWNED`);
+        return;
+      }
+    }
+  }
+}
+
+/* ===== PHASE 14: Cooling slag crusts (hazard) ============================ */
+// A patch of molten slag lands on a bridge, COOLS for a few seconds (orange),
+// then HARDENS (dark) and blocks that bridge until you chip it off.
+// Finish a bridge while the slag is still cooling to avoid the crust entirely.
+const crustCfg = {
+  enabled: false, first: 7, interval: 9, max: 2, cool: 3.5, hp: 2,
+  kickMin: 40, kickMax: 70,   // Phase 15: degrees the filter is knocked when slag lands
+  drift: 10,                  // Phase 15: degrees/second the filter drifts while slag cools
+};
+const crusts = [];   // { bridge, u (0..1 along bridge), state: 'cooling'|'hard', t, hp }
+let crustTimer = 0;
+
+function initCrusts(cfg) {
+  crusts.length = 0;
+  crustCfg.enabled = !!(cfg && cfg.enabled);
+  if (!crustCfg.enabled) return;
+  Object.assign(crustCfg, cfg);
+  crustTimer = cfg.first;
+}
+function spawnCrust() {
+  const free = bridges.filter((b) => !b.done && !crusts.some((c) => c.bridge === b.id));
+  if (!free.length) return;
+  const b = free[Math.floor(Math.random() * free.length)];
+  const dir = Math.random() < 0.5 ? -1 : 1;
+  crusts.push({ bridge: b.id, u: 0.25 + Math.random() * 0.5, state: 'cooling', t: 0, hp: crustCfg.hp, dir });
+  shockBridge(b, dir);
+  fxCrustLanding(b, crusts[crusts.length - 1]);
+}
+
+/* ===== PHASE 15: Crust repositioning (forced filter moves) =============== */
+// 1) Thermal shock: when slag lands, the cross-filter is knocked off its angle
+//    and the highlight progress is lost.
+// 2) Drift: while the slag is still cooling, the filter keeps creeping the same
+//    way, so you must keep re-aiming until the bridge is lit (or the crust hardens).
+function shockBridge(b, dir) {
+  // random kick of kickMin..kickMax degrees; retry (alternating direction) so the
+  // shock never lands the filter near the answer by luck
+  let next = b.angle;
+  for (let i = 0; i < 80; i++) {
+    // (if the filter sits ~45deg off, every full-size kick lands near the answer, so fall back to a smaller kick)
+    const lo = i < 40 ? crustCfg.kickMin : 15, hi = i < 40 ? crustCfg.kickMax : 35;
+    const kick = lo + Math.random() * (hi - lo);
+    next = norm360(b.angle + (i % 2 ? -dir : dir) * kick);
+    if (angDist90(next, b.target) >= 25) break;
+  }
+  b.angle = next;
+  b.progress = 0;
+  b.shock = 0.8;
+  fxShock(b);
+}
+function driftFilters(dt) {
+  for (const c of crusts) {
+    if (c.state !== 'cooling') continue;
+    const b = bridges[c.bridge];
+    if (b.done) continue;
+    // the filter always creeps AWAY from the stress angle, so you must keep steering back
+    const s = ((((b.angle - b.target) % 90) + 135) % 90) - 45;   // -45..45
+    b.angle = norm360(b.angle + (s >= 0 ? 1 : -1) * crustCfg.drift * dt);
+  }
+}
+function updateCrusts(dt) {
+  if (!crustCfg.enabled) return;
+  crustTimer -= dt;
+  if (crustTimer <= 0) {
+    crustTimer += crustCfg.interval;
+    if (crusts.length < crustCfg.max) spawnCrust();
+  }
+  driftFilters(dt);
+  for (const c of crusts) {
+    c.t += dt;
+    if (c.state === 'cooling' && c.t >= crustCfg.cool) { c.state = 'hard'; c.t = 0; fxHarden(c); }
+  }
+  for (let i = crusts.length - 1; i >= 0; i--) {
+    if (bridges[crusts[i].bridge].done) crusts.splice(i, 1);   // lit in time: crust is gone
+  }
+}
+function crustRect(c) {
+  const b = bridges[c.bridge];
+  return { x: b.x + b.w * c.u - 28, y: b.y - 8, w: 56, h: b.h + 16 };
+}
+function chipCrust(b) {
+  if (!b) return false;
+  const c = crusts.find((v) => v.bridge === b.id && v.state === 'hard');
+  if (!c) return false;
+  c.hp--;
+  fxChip(c, c.hp <= 0);
+  if (c.hp <= 0) crusts.splice(crusts.indexOf(c), 1);
+  return true;
+}
+function crustClick(mx, my) {
+  for (const c of crusts) {
+    if (c.state !== 'hard') continue;
+    const r = crustRect(c);
+    if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+      selectBridge(c.bridge, false);
+      return chipCrust(bridges[c.bridge]);
+    }
+  }
+  return false;
+}
+function drawCrusts(b) {
+  for (const c of crusts) {
+    if (c.bridge !== b.id) continue;
+    const cx = b.x + b.w * c.u, cy = b.y + b.h / 2;
+    if (c.state === 'cooling') {
+      const f = clamp(c.t / crustCfg.cool, 0, 1);
+      const pulse = 0.8 + Math.sin(game.clock * 8) * 0.2;
+      const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, 30);
+      g.addColorStop(0, `rgba(255,${Math.round(lerp(230, 110, f))},60,${0.95 * pulse})`);
+      g.addColorStop(1, 'rgba(200,60,20,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(cx, cy, 20 + 10 * f, 16, 0, 0, TAU); ctx.fill();
+      text('COOLING', cx, b.y - 9, { size: 10, bold: true, align: 'center', color: '#ff9a40', alpha: 0.6 + 0.4 * pulse });
+    } else {
+      ctx.beginPath();
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * TAU;
+        const rad2 = 22 + ((i * 7 + Math.round(c.u * 10)) % 5) * 2.2;
+        const px = cx + Math.cos(a) * rad2, py = cy + Math.sin(a) * rad2 * 0.62;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = '#2a2522'; ctx.fill();
+      ctx.strokeStyle = '#6b5648'; ctx.lineWidth = 2; ctx.stroke();
+      if (c.hp < crustCfg.hp) {
+        ctx.strokeStyle = '#ff9a40'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(cx - 12, cy - 8); ctx.lineTo(cx - 2, cy); ctx.lineTo(cx + 6, cy - 4); ctx.lineTo(cx + 14, cy + 8); ctx.stroke();
+      }
+      text('CLICK / X', cx, b.y - 9, { size: 10, bold: true, align: 'center', color: '#ffcf70' });
+    }
+  }
+}
+
+/* ===== PHASE 17: Collisions, particles and visual effects ================ */
+// Collision helpers (circle-vs-rect for falling slag, point-vs-rect for clicks)
+function pointInRect(px, py, r) { return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+function circleRect(cx, cy, cr, rx, ry, rw, rh) {
+  const nx = clamp(cx, rx, rx + rw), ny = clamp(cy, ry, ry + rh);
+  return (cx - nx) * (cx - nx) + (cy - ny) * (cy - ny) <= cr * cr;
+}
+
+const fx = { parts: [], popups: [], shake: 0 };
+const FX_MAX = 450;
+function initFX() { fx.parts.length = 0; fx.popups.length = 0; fx.shake = 0; }
+function addShake(a) { fx.shake = Math.max(fx.shake, a); }
+
+function burst(x, y, n, o) {
+  for (let i = 0; i < n && fx.parts.length < FX_MAX; i++) {
+    const a = o.angle === undefined ? Math.random() * TAU : o.angle + (Math.random() - 0.5) * (o.spread || TAU);
+    const sp = lerp(o.min, o.max, Math.random());
+    const life = lerp(o.lifeMin || 0.4, o.lifeMax || 0.9, Math.random());
+    fx.parts.push({
+      kind: o.kind || 'spark', x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      grav: o.grav === undefined ? 300 : o.grav, drag: o.drag === undefined ? 0.4 : o.drag,
+      life, max: life, size: lerp(o.sizeMin || 1.5, o.sizeMax || 3.5, Math.random()),
+      color: Array.isArray(o.color) ? o.color[Math.floor(Math.random() * o.color.length)] : (o.color || '#ffcf70'),
+    });
+  }
+}
+function popup(x, y, str, color, size) {
+  fx.popups.push({ x, y, str, color: color || '#ffcf70', size: size || 16, t: 0, max: 1.1 });
+}
+function spawnDrop(x, y, vx) {
+  if (fx.parts.length >= FX_MAX) return;
+  fx.parts.push({ kind: 'drop', x, y, vx, vy: -40 + Math.random() * 60, grav: 520, drag: 0, life: 3, max: 3, size: 3.5, color: '#ff9a30' });
+}
+function steam(x, y, n) {
+  burst(x, y, n, { kind: 'steam', angle: -Math.PI / 2, spread: 0.9, min: 10, max: 38, grav: -30, drag: 0.8, lifeMin: 0.7, lifeMax: 1.4, sizeMin: 4, sizeMax: 9, color: '#cfe3f5' });
+}
+const SPARK_COLORS = ['#fff0b0', '#ffcf70', '#ff9a30', '#ff6a1a'];
+
+function updateFX(dt) {
+  fx.shake = Math.max(0, fx.shake - dt * 22);
+  for (let i = fx.parts.length - 1; i >= 0; i--) {
+    const p = fx.parts[i];
+    p.life -= dt;
+    p.vy += p.grav * dt;
+    const k = Math.max(0, 1 - p.drag * dt);
+    p.vx *= k; if (p.kind !== 'drop') p.vy *= k;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    let dead = p.life <= 0;
+    if (!dead && p.kind === 'drop') {
+      // collision: molten drop vs water surface
+      if (water.enabled && p.y >= water.y) {
+        steam(p.x, water.y, 3); burst(p.x, water.y, 4, { kind: 'drip', angle: -Math.PI / 2, spread: 1.2, min: 40, max: 90, color: '#9fd8ff', lifeMin: 0.3, lifeMax: 0.5 });
+        dead = true;
+      }
+      // collision: molten drop vs glass bridge
+      if (!dead) {
+        for (const b of bridges) {
+          if (circleRect(p.x, p.y, p.size, b.x, b.y, b.w, b.h)) {
+            burst(p.x, b.y, 8, { angle: -Math.PI / 2, spread: 2.2, min: 50, max: 150, color: SPARK_COLORS, lifeMin: 0.25, lifeMax: 0.5 });
+            dead = true; break;
+          }
+        }
+      }
+      if (!dead && p.y > FLOOR_Y) dead = true;
+    }
+    if (dead) fx.parts.splice(i, 1);
+  }
+  for (let i = fx.popups.length - 1; i >= 0; i--) {
+    const q = fx.popups[i];
+    q.t += dt; q.y -= 34 * dt;
+    if (q.t >= q.max) fx.popups.splice(i, 1);
+  }
+}
+function drawParticles() {
+  for (const p of fx.parts) {
+    const a = clamp(p.life / p.max, 0, 1);
+    if (p.kind === 'steam') {
+      ctx.globalAlpha = a * 0.3; ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (1 + 1.6 * (1 - a)), 0, TAU); ctx.fill();
+    } else if (p.kind === 'drop') {
+      ctx.globalAlpha = 1; ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 0.35; ctx.fillRect(p.x - 1, p.y - 14, 2, 12);
+    } else if (p.kind === 'confetti') {
+      ctx.globalAlpha = Math.min(1, a * 2); ctx.fillStyle = p.color;
+      ctx.fillRect(p.x, p.y, p.size * 1.6, p.size);
+    } else if (p.kind === 'chip') {
+      ctx.globalAlpha = a; ctx.fillStyle = p.color;
+      ctx.fillRect(p.x, p.y, p.size, p.size);
+    } else {
+      ctx.globalAlpha = a; ctx.fillStyle = p.color;
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (0.5 + 0.5 * a), 0, TAU); ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawPopups() {
+  for (const q of fx.popups) {
+    const a = 1 - q.t / q.max;
+    text(q.str, q.x, q.y, { size: q.size, bold: true, align: 'center', color: q.color, alpha: clamp(a * 1.6, 0, 1), shadow: '#000', blur: 6 });
+  }
+}
+function applyShake() {
+  if (fx.shake > 0.05) ctx.translate((Math.random() - 0.5) * 2 * fx.shake, (Math.random() - 0.5) * 2 * fx.shake);
+}
+
+// ---- effect triggers (called from the gameplay code above) ----
+function fxBridgeLit(b) {
+  burst(b.node.x, b.node.y, 26, { min: 60, max: 220, color: SPARK_COLORS, lifeMin: 0.4, lifeMax: 1.0 });
+  burst(b.x + b.w / 2, b.y + b.h / 2, 18, { angle: -Math.PI / 2, spread: 2.6, min: 50, max: 170, color: ['#fff0b0', '#9fd8ff'], lifeMin: 0.5, lifeMax: 1.1 });
+  popup(b.node.x, b.node.y - b.node.r - 26, 'LIT!', '#ffcf70', 20);
+  addShake(3);
+}
+function fxLever(l) {
+  burst(l.x, l.y - l.h + 6, l.on ? 12 : 6, { min: 40, max: 140, color: l.on ? SPARK_COLORS : ['#9a8878', '#6b5648'], lifeMin: 0.25, lifeMax: 0.55 });
+}
+function fxSubmerge(l) {
+  burst(l.x, water.y, 22, { kind: 'drip', angle: -Math.PI / 2, spread: 1.6, min: 80, max: 200, color: ['#9fd8ff', '#4aa3ff'], lifeMin: 0.4, lifeMax: 0.8, grav: 420 });
+  steam(l.x, water.y, 6);
+  addShake(6);
+}
+function fxWaterTick() {
+  for (let i = 0; i < 18; i++) {
+    burst(Math.random() * W, water.y, 1, { kind: 'drip', angle: -Math.PI / 2, spread: 0.8, min: 50, max: 130, color: '#9fd8ff', lifeMin: 0.3, lifeMax: 0.6, grav: 380 });
+  }
+  addShake(3);
+}
+function fxShock(b) {
+  burst(b.node.x, b.node.y, 20, { min: 80, max: 240, color: ['#ff5040', '#ff9a30', '#ffcf70'], lifeMin: 0.3, lifeMax: 0.7 });
+  addShake(5);
+}
+function fxCrustLanding(b, c) {
+  const cx = b.x + b.w * c.u;
+  for (let i = 0; i < 5; i++) spawnDrop(cx + (Math.random() - 0.5) * 40, b.y - 90 - Math.random() * 40, (Math.random() - 0.5) * 50);
+}
+function fxHarden(c) {
+  const b = bridges[c.bridge];
+  steam(b.x + b.w * c.u, b.y + b.h / 2, 7);
+}
+function fxChip(c, cleared) {
+  const b = bridges[c.bridge];
+  const x = b.x + b.w * c.u, y = b.y + b.h / 2;
+  burst(x, y, cleared ? 22 : 10, { kind: 'chip', min: 60, max: 200, color: ['#2a2522', '#6b5648', '#ff9a40'], lifeMin: 0.4, lifeMax: 0.9, grav: 500, sizeMin: 2, sizeMax: 4.5 });
+  popup(x, b.y - 16, cleared ? 'CLEARED!' : 'CRACK!', cleared ? '#9fffb0' : '#ffb347', cleared ? 16 : 14);
+  addShake(cleared ? 4 : 2);
+}
+function fxWin() {
+  for (let i = 0; i < 140 && fx.parts.length < FX_MAX; i++) {
+    fx.parts.push({
+      kind: 'confetti', x: Math.random() * W, y: -10 - Math.random() * 120,
+      vx: (Math.random() - 0.5) * 80, vy: 40 + Math.random() * 120, grav: 90, drag: 0.1,
+      life: 3 + Math.random() * 2, max: 5, size: 3 + Math.random() * 3,
+      color: ['#ffcf70', '#ff9a30', '#9fd8ff', '#9fffb0', '#fff0b0'][Math.floor(Math.random() * 5)],
+    });
+  }
+}
+function fxLose() {
+  addShake(14);
+  burst(W / 2, H / 2, 40, { min: 100, max: 320, color: ['#ff5040', '#ff9a30', '#6b5648'], lifeMin: 0.5, lifeMax: 1.2 });
+}
+
+/* ===== PHASE 11: Level 1 tutorial hints ================================== */
+const tut = { active: false, step: 0, rotated: 0, selectedByPlayer: false };
+const TUT_TEXT = [
+  ['STEP 1 / 4  -  SELECT A POLARISCOPE', 'Click a dial (or press Q / E) to select it.'],
+  ['STEP 2 / 4  -  ROTATE THE CROSS-FILTER', 'Drag around the dial, scroll the mouse wheel, or hold A / D.'],
+  ['STEP 3 / 4  -  FIND THE STRESS LINES', 'Lines glow brighter near the right angle. Hold it until the ring fills.'],
+  ['STEP 4 / 4  -  LIGHT THE REST', 'Nice! Select the next bridge and repeat before time runs out.'],
+];
+function initTutorial(active) {
+  tut.active = !!active; tut.step = 0; tut.rotated = 0; tut.selectedByPlayer = false;
+}
+function updateTutorial() {
+  if (!tut.active) return;
+  const doneCount = bridges.filter((b) => b.done).length;
+  if (tut.step === 0 && tut.selectedByPlayer) tut.step = 1;
+  else if (tut.step === 1 && tut.rotated > 45) tut.step = 2;
+  else if (tut.step === 2 && doneCount > 0) tut.step = 3;
+}
+
+/* ===== PHASE 19: Instant restart, level transitions and pause ============ */
+// Fade transition: fade OUT (callback runs at full black) then fade IN.
+const trans = { phase: 'none', t: 0, dur: 0.22, alpha: 0, cb: null };
+function transitionTo(cb) {
+  if (trans.phase === 'out') return;
+  trans.phase = 'out'; trans.t = 0; trans.cb = cb;
+}
+function updateTrans(dt) {
+  if (trans.phase === 'none') return;
+  trans.t += dt;
+  if (trans.phase === 'out') {
+    trans.alpha = clamp(trans.t / trans.dur, 0, 1);
+    if (trans.t >= trans.dur) {
+      const cb = trans.cb; trans.cb = null;
+      trans.phase = 'in'; trans.t = 0; trans.alpha = 1;
+      if (cb) cb();
+    }
+  } else {
+    trans.alpha = clamp(1 - trans.t / trans.dur, 0, 1);
+    if (trans.t >= trans.dur) { trans.phase = 'none'; trans.alpha = 0; }
+  }
+}
+function drawTrans() {
+  if (trans.alpha <= 0) return;
+  ctx.fillStyle = `rgba(8,3,2,${trans.alpha})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function startLevel(i) { transitionTo(() => loadLevel(i)); }       // fade + 3-2-1 intro
+function goMenu() {
+  transitionTo(() => { game.state = 'menu'; input.drag = null; input.keys = {}; });
+}
+// INSTANT restart: no countdown, no fade-out; just a quick flash so you see it happened.
+function restartLevel() {
+  loadLevel(game.levelIndex, true);
+  trans.phase = 'in'; trans.t = trans.dur * 0.5; trans.alpha = 0.5; trans.cb = null;
+}
+
+function pauseGame() {
+  if (game.state !== 'play' && game.state !== 'ready') return;
+  game.resumeState = game.state;
+  game.state = 'pause';
+  input.drag = null; input.keys = {};
+  fx.shake = 0;
+}
+function resumeGame() {
+  if (game.state !== 'pause') return;
+  game.state = game.resumeState || 'play';
+  input.keys = {};
+}
+
+const pauseButtons = [
+  { id: 'resume',  label: 'RESUME',    key: 'P / Esc', x: W / 2 - 130, y: 268, w: 260, h: 46 },
+  { id: 'restart', label: 'RESTART',   key: 'R',       x: W / 2 - 130, y: 324, w: 260, h: 46 },
+  { id: 'menu',    label: 'MAIN MENU', key: 'M',       x: W / 2 - 130, y: 380, w: 260, h: 46 },
+];
+function pauseClick(px, py) {
+  for (const b of pauseButtons) {
+    if (!pointInRect(px, py, b)) continue;
+    if (b.id === 'resume') resumeGame();
+    else if (b.id === 'restart') restartLevel();
+    else goMenu();
+    return true;
+  }
+  return false;
+}
+function drawPause() {
+  dim(0.68);
+  rr(W / 2 - 200, 140, 400, 330, 14);
+  ctx.fillStyle = 'rgba(18,10,7,0.96)'; ctx.fill();
+  ctx.strokeStyle = '#ffb347'; ctx.lineWidth = 2.5; ctx.stroke();
+  text('PAUSED', W / 2, 202, { size: 42, bold: true, align: 'center', color: '#ffcf70', shadow: '#ff9a30', blur: 18 });
+  text(`Level ${game.levelIndex + 1} - ${game.level.name}`, W / 2, 238, { size: 13, align: 'center', color: '#9fd8ff' });
+  for (const b of pauseButtons) {
+    const hot = pointInRect(input.mouse.x, input.mouse.y, b);
+    rr(b.x, b.y, b.w, b.h, 9);
+    ctx.fillStyle = hot ? 'rgba(255,140,40,0.35)' : 'rgba(30,18,12,0.9)'; ctx.fill();
+    ctx.strokeStyle = hot ? '#ffcf70' : 'rgba(255,190,90,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+    text(b.label, b.x + 20, b.y + 29, { size: 16, bold: true, color: '#ffb347' });
+    text(b.key, b.x + b.w - 16, b.y + 29, { size: 12, align: 'right', color: '#9a8878' });
+  }
+  text('Game also pauses when you switch tabs', W / 2, 452, { size: 11, align: 'center', color: '#6b5648' });
+}
+
+/* ===== PHASE 9: Win and lose ============================================= */
+function win() { game.state = 'win'; input.drag = null; fxWin(); }
+function lose(reason) { game.state = 'lose'; game.loseReason = reason; input.drag = null; fxLose(); }
+function checkEnd() {
+  if (game.state !== 'play') return;
+  if (bridges.every((b) => b.done)) { win(); return; }
+  if (game.timeLeft <= 0) { game.timeLeft = 0; lose('TIME UP'); }
+}
+
+/* ===== PHASE 8: Game states - update ===================================== */
+function update(dt) {
+  game.clock += dt;
+  updateTrans(dt);
+  if (game.state === 'pause') return;   // Phase 19: timers, water, crusts and particles all freeze
+  updateEmbers(dt);
+  updateFX(dt);          // runs in every state so confetti and shake finish on win/lose
+  if (game.state === 'ready') {
+    game.readyTimer -= dt;
+    if (game.readyTimer <= 0) game.state = 'play';
+    return;
+  }
+  if (game.state !== 'play') return;
+
+  game.timeUsed += dt;
+  game.timeLeft -= dt;
+  handleHeldKeys(dt);
+  updateBridges(dt);
+  updateWater(dt);
+  updateLevers();
+  updateCrusts(dt);
+  updateTutorial();
+  checkEnd();
+}
+
+/* ===== PHASE 2: Foundry hall scene ======================================= */
+const bg = document.createElement('canvas');
+bg.width = W; bg.height = H;
+
+function buildBackground() {
+  const c = bg.getContext('2d');
+  const rnd = makeRng(99);
+
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0c0605');
+  g.addColorStop(0.55, '#1f0e08');
+  g.addColorStop(1, '#3d170a');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+
+  // bricks
+  const bh = 22, bw = 54;
+  for (let row = 0; row * bh < FLOOR_Y; row++) {
+    const off = (row % 2) * (bw / 2);
+    for (let x = -off; x < W; x += bw) {
+      c.fillStyle = `rgba(120,50,25,${0.05 + rnd() * 0.07})`;
+      c.fillRect(x + 1, row * bh + 1, bw - 2, bh - 2);
+    }
+  }
+  c.strokeStyle = 'rgba(0,0,0,0.35)'; c.lineWidth = 1;
+  for (let row = 0; row * bh <= FLOOR_Y; row++) {
+    c.beginPath(); c.moveTo(0, row * bh + 0.5); c.lineTo(W, row * bh + 0.5); c.stroke();
+    const off = (row % 2) * (bw / 2);
+    for (let x = -off; x < W; x += bw) {
+      c.beginPath(); c.moveTo(x + 0.5, row * bh); c.lineTo(x + 0.5, row * bh + bh); c.stroke();
+    }
   }
 
-  // outer ring of the cross-filter (turns green inside the zone)
-  ctx.fillStyle = '#3a2a20';
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, p.r + 8, 0, Math.PI * 2);
-  ctx.fill();
-  if (p.inZone) ctx.strokeStyle = '#7dff9a';
-  else ctx.strokeStyle = isSel ? '#ffd27a' : (hover ? '#ffb066' : '#7a5a42');
-  ctx.lineWidth = isSel ? 4 : 3;
-  ctx.stroke();
+  // side columns
+  for (const cx of [0, W - 34]) {
+    const cg = c.createLinearGradient(cx, 0, cx + 34, 0);
+    cg.addColorStop(0, '#171110'); cg.addColorStop(0.5, '#2c2220'); cg.addColorStop(1, '#171110');
+    c.fillStyle = cg; c.fillRect(cx, 0, 34, FLOOR_Y);
+    c.fillStyle = 'rgba(0,0,0,0.4)';
+    for (let y = 70; y < FLOOR_Y; y += 70) c.fillRect(cx, y, 34, 5);
+    c.fillStyle = '#6b5648';
+    for (let y = 60; y < FLOOR_Y; y += 70) {
+      c.beginPath(); c.arc(cx + 8, y, 2, 0, TAU); c.arc(cx + 26, y, 2, 0, TAU); c.fill();
+    }
+  }
 
-  // glass disc with polarization lines (rotates with the filter)
+  // ceiling girder with cross bracing
+  const gg = c.createLinearGradient(0, 0, 0, 54);
+  gg.addColorStop(0, '#1a1413'); gg.addColorStop(1, '#2d2420');
+  c.fillStyle = gg; c.fillRect(0, 0, W, 54);
+  c.strokeStyle = 'rgba(0,0,0,0.45)'; c.lineWidth = 3;
+  for (let x = 0; x < W; x += 54) {
+    c.beginPath(); c.moveTo(x, 4); c.lineTo(x + 54, 50); c.moveTo(x + 54, 4); c.lineTo(x, 50); c.stroke();
+  }
+  c.fillStyle = '#4a3b33'; c.fillRect(0, 50, W, 4);
+  c.fillStyle = '#6b5648';
+  for (let x = 14; x < W; x += 54) { c.beginPath(); c.arc(x, 51.5, 1.6, 0, TAU); c.fill(); }
+
+  // floor plate
+  const fg = c.createLinearGradient(0, FLOOR_Y, 0, H);
+  fg.addColorStop(0, '#2c211c'); fg.addColorStop(1, '#0f0a08');
+  c.fillStyle = fg; c.fillRect(0, FLOOR_Y, W, H - FLOOR_Y);
+  c.fillStyle = 'rgba(255,110,40,0.55)'; c.fillRect(0, FLOOR_Y, W, 2);
+  c.fillStyle = '#6b5648';
+  for (let x = 20; x < W; x += 40) {
+    c.beginPath(); c.arc(x, FLOOR_Y + 14, 2, 0, TAU); c.arc(x, FLOOR_Y + 30, 2, 0, TAU); c.fill();
+  }
+  c.strokeStyle = 'rgba(0,0,0,0.5)'; c.lineWidth = 2;
+  for (let x = 0; x < W; x += 120) { c.beginPath(); c.moveTo(x, FLOOR_Y); c.lineTo(x, H); c.stroke(); }
+}
+
+const embers = [];
+function newEmber(randomY) {
+  return {
+    x: 300 + Math.random() * 360,
+    y: randomY ? 120 + Math.random() * 400 : 450,
+    vx: (Math.random() - 0.5) * 16,
+    vy: -(18 + Math.random() * 40),
+    life: randomY ? Math.random() : 1,
+    size: 1 + Math.random() * 2.2,
+  };
+}
+function initEmbers() { for (let i = 0; i < 46; i++) embers.push(newEmber(true)); }
+function updateEmbers(dt) {
+  for (const e of embers) {
+    e.x += (e.vx + Math.sin(game.clock * 2 + e.y * 0.05) * 8) * dt;
+    e.y += e.vy * dt;
+    e.life -= dt * 0.35;
+    // collision: an ember that meets the rising water sizzles out
+    if (water.enabled && e.y >= water.y && Math.random() < 0.15) steam(e.x, water.y, 1);
+    if (e.life <= 0 || e.y < 60 || (water.enabled && e.y >= water.y)) Object.assign(e, newEmber(false));
+  }
+}
+function drawEmbers() {
+  for (const e of embers) {
+    ctx.globalAlpha = clamp(e.life, 0, 1) * 0.9;
+    ctx.fillStyle = e.life > 0.5 ? '#ffd27a' : '#ff7a2a';
+    ctx.fillRect(e.x, e.y, e.size, e.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawCrucible() {
+  const t = game.clock;
+  // ladle housing + slag stream
+  ctx.fillStyle = '#241c18'; ctx.fillRect(452, 54, 56, 24);
+  ctx.fillStyle = '#ff8a2a'; ctx.fillRect(468, 74, 24, 4);
+  const sx = 480 + Math.sin(t * 3) * 1.5;
+  const top = 78, bottom = 452;
+  const sg = ctx.createLinearGradient(0, top, 0, bottom);
+  sg.addColorStop(0, '#ffd27a'); sg.addColorStop(1, '#ff6a1a');
+  ctx.strokeStyle = sg; ctx.lineCap = 'round';
+  ctx.lineWidth = 8 + Math.sin(t * 5) * 1.5;
+  ctx.beginPath(); ctx.moveTo(sx, top); ctx.lineTo(sx + Math.sin(t * 2) * 2, bottom); ctx.stroke();
+  ctx.save(); ctx.globalAlpha = 0.22; ctx.lineWidth = 24; ctx.stroke(); ctx.restore();
+
+  // bowl
+  const bowl = ctx.createLinearGradient(420, 0, 540, 0);
+  bowl.addColorStop(0, '#1b1411'); bowl.addColorStop(0.5, '#3a2c25'); bowl.addColorStop(1, '#1b1411');
+  ctx.beginPath();
+  ctx.moveTo(420, 452); ctx.lineTo(540, 452); ctx.lineTo(522, FLOOR_Y); ctx.lineTo(438, FLOOR_Y);
+  ctx.closePath(); ctx.fillStyle = bowl; ctx.fill();
+  ctx.strokeStyle = '#5a463a'; ctx.lineWidth = 2; ctx.stroke();
+
+  // molten surface
+  const mg = ctx.createRadialGradient(480, 452, 4, 480, 452, 62);
+  mg.addColorStop(0, '#fff0b0'); mg.addColorStop(0.5, '#ff9a2a'); mg.addColorStop(1, '#c43a10');
+  ctx.beginPath(); ctx.ellipse(480, 452, 60, 9, 0, 0, TAU); ctx.fillStyle = mg; ctx.fill();
+  ctx.fillStyle = 'rgba(255,240,170,0.8)';
+  for (let i = 0; i < 4; i++) {
+    const bx = 480 + Math.sin(t * 1.3 + i * 1.7) * 40;
+    const by = 452 + Math.cos(t * 1.9 + i * 2.3) * 4;
+    ctx.beginPath(); ctx.arc(bx, by, 1.5 + ((t * 2 + i) % 1.5), 0, TAU); ctx.globalAlpha = 0.5; ctx.fill(); ctx.globalAlpha = 1;
+  }
+}
+
+function drawScene() {
+  ctx.drawImage(bg, 0, 0);
+  const flick = 0.85 + Math.sin(game.clock * 7) * 0.05 + Math.sin(game.clock * 13.3) * 0.04;
+  const rg = ctx.createRadialGradient(480, 470, 20, 480, 470, 340);
+  rg.addColorStop(0, `rgba(255,140,40,${0.38 * flick})`);
+  rg.addColorStop(0.5, `rgba(200,70,20,${0.14 * flick})`);
+  rg.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+  drawCrucible();
+  drawEmbers();
+}
+
+/* ===== PHASE 5 / 4: Draw bridges, stress lines, polariscope + cross-filter  */
+function drawSupports(b) {
+  if (b.support === 'pillar') {
+    const top = b.y + b.h;
+    for (const px of [b.x + 2, b.x + b.w - 20]) {
+      ctx.fillStyle = '#2b221d'; ctx.fillRect(px, top, 18, H - top);
+      ctx.fillStyle = '#3d3029'; ctx.fillRect(px, top, 4, H - top);
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 2;
+      for (let y = top + 20; y < FLOOR_Y; y += 40) {
+        ctx.beginPath(); ctx.moveTo(px, y); ctx.lineTo(px + 18, y + 20); ctx.stroke();
+      }
+    }
+  } else {
+    for (const rx of [b.x + 10, b.x + b.w - 16]) {
+      ctx.fillStyle = '#3a2f28'; ctx.fillRect(rx, 54, 6, b.y - 54);
+      ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.lineWidth = 1;
+      for (let y = 60; y < b.y; y += 10) {
+        ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx + 6, y + 5); ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawBeam(b) {
+  if (!b.powered || b.done) return;
+  const n = b.node;
+  const a = 0.05 + 0.14 * b.closeness;
+  const g = ctx.createLinearGradient(0, n.y + n.r, 0, b.y);
+  g.addColorStop(0, `rgba(255,200,110,${a * 1.6})`);
+  g.addColorStop(1, `rgba(255,160,60,${a * 0.4})`);
+  ctx.beginPath();
+  ctx.moveTo(n.x - 18, n.y + n.r + 6); ctx.lineTo(n.x + 18, n.y + n.r + 6);
+  ctx.lineTo(b.x + b.w - 16, b.y); ctx.lineTo(b.x + 16, b.y);
+  ctx.closePath(); ctx.fillStyle = g; ctx.fill();
+}
+
+function drawStressLines(b) {
+  const lines = 7, pad = 6;
+  const gap = (b.h - pad * 2) / (lines - 1);
+  const t = game.clock;
+  const power = b.done || b.powered;
+  const c = b.done ? 1 : (b.powered ? b.closeness : 0);
+  const pulse = b.done ? 0.85 + Math.sin(t * 4 + b.seed) * 0.15 : 1;
+  const a = power ? (0.14 + 0.86 * c * c) * pulse : 0.05;
+  const hue = b.done ? 48 : lerp(22, 188, c);
+  const light = b.done ? 72 : lerp(46, 80, c);
+
   ctx.save();
-  ctx.translate(p.x, p.y);
-  ctx.beginPath();
-  ctx.arc(0, 0, p.r, 0, Math.PI * 2);
-  ctx.clip();
-  ctx.fillStyle = `rgba(150, 200, 255, ${0.18 + (lit ? p.align * 0.25 : 0)})`;
-  ctx.fillRect(-p.r, -p.r, p.r * 2, p.r * 2);
-
-  ctx.rotate(p.angle);
-  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-  ctx.lineWidth = 1.5;
-  for (let y = -p.r; y <= p.r; y += 7) {
+  rr(b.x + 2, b.y + 2, b.w - 4, b.h - 4, 8); ctx.clip();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.shadowColor = `hsla(${hue},100%,60%,${a})`;
+  ctx.shadowBlur = power ? 4 + 16 * c : 0;
+  for (let k = 0; k < lines; k++) {
+    const base = b.y + pad + k * gap;
     ctx.beginPath();
-    ctx.moveTo(-p.r, y);
-    ctx.lineTo(p.r, y);
+    for (let x = b.x + 8; x <= b.x + b.w - 8; x += 6) {
+      const u = (x - b.x) / b.w;
+      const bend = Math.sin(u * Math.PI * (2 + (k % 3)) + b.seed + k * 0.9 + t * (c > 0.2 ? 0.4 : 0.1)) * (2.5 + (k % 2) * 1.5);
+      const fan = Math.sin(u * Math.PI) * (k - (lines - 1) / 2) * -1.6;
+      const y = base + bend + fan;
+      if (x === b.x + 8) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = `hsla(${hue + (k % 3) * 8},100%,${light}%,${a})`;
+    ctx.lineWidth = 1.5 + 2.2 * c;
     ctx.stroke();
   }
   ctx.restore();
-
-  // handle knobs so the rotation is easy to see
-  ctx.save();
-  ctx.translate(p.x, p.y);
-  ctx.rotate(p.angle);
-  ctx.fillStyle = isSel ? '#ffd27a' : '#c98a4b';
-  ctx.beginPath();
-  ctx.arc(p.r + 4, 0, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(-p.r - 4, 0, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // label and alignment meter (white tick marks the zone threshold)
-  const deg = (p.angle * 180 / Math.PI) % 180;
-  ctx.textAlign = 'center';
-  ctx.font = '13px monospace';
-  ctx.fillStyle = isSel ? '#ffd27a' : '#c9a07a';
-  ctx.fillText('#' + p.id + '  ' + deg.toFixed(0) + '\u00B0', p.x, p.y + p.r + 28);
-
-  const mw = 70;
-  const mx = p.x - mw / 2;
-  const my = p.y + p.r + 35;
-  ctx.fillStyle = 'rgba(0,0,0,0.5)';
-  ctx.fillRect(mx, my, mw, 6);
-  if (!lit) ctx.fillStyle = '#6a5a50';
-  else ctx.fillStyle = p.inZone ? '#7dff9a' : '#ff9a3c';
-  ctx.fillRect(mx, my, mw * p.align, 6);
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(mx + mw * CONFIG.zone - 1, my - 2, 2, 10);
-
-  // warning when the lamp has no power
-  if (!p.powered) {
-    ctx.font = 'bold 11px monospace';
-    ctx.fillStyle = '#ff6a5a';
-    ctx.fillText('NO POWER', p.x, my + 20);
-  }
-  ctx.textAlign = 'left';
-}
-
-function drawPolariscopes() {
-  for (let i = 0; i < polariscopes.length; i++) drawPolariscope(polariscopes[i], i);
-}
-
-// ---------- Transparent bridges + stress lines ----------
-const bridges = [];
-
-function buildStressLines(w, h, seed) {
-  const rnd = seededRandom(seed);
-  const lines = [];
-
-  // long lines running along the span, bending toward the middle
-  const count = 7;
-  for (let k = 0; k < count; k++) {
-    const baseY = 4 + k * (h - 8) / (count - 1);
-    const amp = 1.5 + rnd() * 2.5;
-    const freq = 0.03 + rnd() * 0.04;
-    const phase = rnd() * Math.PI * 2;
-    const side = (k - (count - 1) / 2) / ((count - 1) / 2);   // -1 .. 1
-    const pts = [];
-    for (let x = 0; x <= w; x += 6) {
-      const bump = Math.exp(-Math.pow((x - w / 2) / (w * 0.2), 2)) * 5 * side;
-      let y = baseY + Math.sin(x * freq + phase) * amp + bump;
-      y = Math.max(2, Math.min(h - 2, y));
-      pts.push({ x, y });
-    }
-    lines.push(pts);
-  }
-
-  // short diagonal lines in both corners where bridges crack first
-  for (const end of [0, 1]) {
-    for (let j = 0; j < 2; j++) {
-      const pts = [];
-      const off = j * 9;
-      for (let t = 0; t <= 1.001; t += 0.1) {
-        const dx = 6 + off + t * 30;
-        const x = end === 0 ? dx : w - dx;
-        const y = (h - 3) - t * (h - 6) + Math.sin(t * Math.PI) * 3;
-        pts.push({ x, y });
-      }
-      lines.push(pts);
-    }
-  }
-  return lines;
-}
-
-function makeBridge(sourceIndex, seed) {
-  const src = polariscopes[sourceIndex];
-  const w = LAYOUT.bridgeW;
-  const h = LAYOUT.bridgeH;
-  return {
-    id: sourceIndex + 1,
-    source: sourceIndex,
-    x: src.x - w / 2,
-    y: LAYOUT.bridgeY,
-    w, h,
-    lines: buildStressLines(w, h, seed),
-    reveal: 0,         // how visible the lines look (0..1)
-    progress: 0,       // hold progress toward highlighting (0..1)
-    done: false,       // true once fully highlighted (stays highlighted)
-    flash: 0           // short white flash when a bridge completes
-  };
-}
-
-function setupBridges() {
-  bridges.length = 0;
-  for (let i = 0; i < polariscopes.length; i++) {
-    bridges.push(makeBridge(i, 1000 + i * 77));
-  }
-  game.bridgesTotal = bridges.length;
-  game.bridgesDone = 0;
-  game.complete = false;
-}
-
-// ---------- Highlight logic ----------
-// Hold the filter inside the zone to fill progress. Drift out and progress
-// drains. When progress reaches 1 the bridge is permanently highlighted.
-function updateBridges(dt) {
-  let done = 0;
-
-  for (const b of bridges) {
-    const p = polariscopes[b.source];
-
-    if (!b.done) {
-      if (p.inZone) b.progress += dt / CONFIG.holdTime;
-      else b.progress -= dt / CONFIG.drainTime;
-      b.progress = Math.max(0, Math.min(1, b.progress));
-
-      if (b.progress >= 1) {
-        b.done = true;
-        b.flash = 1;
-        bridgeFx(b);
-        showToast('Bridge ' + b.id + ' highlighted!');
-      }
-    }
-
-    // visual reveal: follows the angle, boosted by progress, locked on when done
-    const lit = p.powered && !p.crusted;
-    const base = lit ? p.align * 0.75 : p.align * 0.15;
-    const target = b.done ? 1 : Math.min(1, base + b.progress * 0.25);
-    b.reveal += (target - b.reveal) * Math.min(1, dt * 6);
-
-    b.flash = Math.max(0, b.flash - dt * 2.5);
-    if (b.done) done++;
-  }
-
-  game.bridgesDone = done;
-  game.complete = done === bridges.length && bridges.length > 0;
 }
 
 function drawBridge(b) {
-  const poolTop = LAYOUT.pool.y - 8;     // top of the stone basin
-
-  // steel supports under both ends
-  ctx.fillStyle = '#2d2019';
-  ctx.fillRect(b.x + 4, b.y + b.h, 14, poolTop - (b.y + b.h));
-  ctx.fillRect(b.x + b.w - 18, b.y + b.h, 14, poolTop - (b.y + b.h));
-  ctx.fillStyle = 'rgba(255,140,50,0.15)';
-  ctx.fillRect(b.x + 14, b.y + b.h, 4, poolTop - (b.y + b.h));
-  ctx.fillRect(b.x + b.w - 8, b.y + b.h, 4, poolTop - (b.y + b.h));
-
-  // transparent glass deck
+  drawSupports(b);
+  drawBeam(b);
+  // dark polariscope field behind the glass
+  rr(b.x, b.y, b.w, b.h, 10);
+  ctx.fillStyle = 'rgba(6,8,14,0.62)'; ctx.fill();
+  drawStressLines(b);
+  // glass body
   const g = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
-  g.addColorStop(0, 'rgba(190, 225, 255, 0.40)');
-  g.addColorStop(0.5, 'rgba(150, 200, 240, 0.22)');
-  g.addColorStop(1, 'rgba(120, 170, 220, 0.34)');
-  ctx.fillStyle = g;
-  ctx.fillRect(b.x, b.y, b.w, b.h);
+  g.addColorStop(0, 'rgba(190,230,255,0.28)');
+  g.addColorStop(0.5, 'rgba(120,180,230,0.10)');
+  g.addColorStop(1, 'rgba(160,210,255,0.22)');
+  rr(b.x, b.y, b.w, b.h, 10); ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = b.done ? 'rgba(255,220,140,0.95)' : 'rgba(190,230,255,0.55)';
+  ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(b.x + 14, b.y + 5); ctx.lineTo(b.x + b.w - 14, b.y + 5); ctx.stroke();
+  // steel clamps
+  ctx.fillStyle = '#3b312b';
+  ctx.fillRect(b.x - 6, b.y - 4, 12, b.h + 8);
+  ctx.fillRect(b.x + b.w - 6, b.y - 4, 12, b.h + 8);
+  drawCrusts(b);
+  if (b.done) text('LIT', b.x + b.w / 2, b.y + b.h + 16, { size: 12, bold: true, align: 'center', color: '#ffcf70' });
+}
 
-  // light from the polariscope warms the glass
-  ctx.fillStyle = `rgba(255, 240, 200, ${b.reveal * 0.18})`;
-  ctx.fillRect(b.x, b.y, b.w, b.h);
-
-  // stress lines (clipped to the deck)
+function drawNode(b) {
+  const n = b.node, r = n.r;
+  const sel = game.selected === b.id;
+  const pw = b.powered || b.done;
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(b.x, b.y, b.w, b.h);
-  ctx.clip();
-  ctx.translate(b.x, b.y);
-
-  // photoelastic colour bands that slowly drift
-  const hue = (game.time * 40 + b.id * 60) % 360;
-  const lg = ctx.createLinearGradient(0, 0, b.w, 0);
-  lg.addColorStop(0, `hsl(${hue}, 100%, 62%)`);
-  lg.addColorStop(0.33, `hsl(${(hue + 80) % 360}, 100%, 62%)`);
-  lg.addColorStop(0.66, `hsl(${(hue + 160) % 360}, 100%, 62%)`);
-  lg.addColorStop(1, `hsl(${(hue + 240) % 360}, 100%, 62%)`);
-  ctx.strokeStyle = lg;
-  ctx.lineWidth = b.done ? 2.2 : 1.6;
-  ctx.lineJoin = 'round';
-
-  // faint ghost lines are always there, bright lines depend on reveal
-  ctx.globalAlpha = 0.05 + b.reveal * b.reveal * 0.9;
-  for (const pts of b.lines) {
-    ctx.beginPath();
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-    ctx.stroke();
+  ctx.translate(n.x, n.y);
+  if (b.shock > 0) {   // Phase 15: shake + red flash on thermal shock
+    ctx.translate(Math.sin(game.clock * 60) * 4 * b.shock, 0);
+    ctx.strokeStyle = `rgba(255,70,40,${b.shock})`; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(0, 0, r + 12, 0, TAU); ctx.stroke();
   }
-  ctx.globalAlpha = 1;
+
+  // housing
+  ctx.beginPath(); ctx.arc(0, 0, r + 9, 0, TAU);
+  ctx.fillStyle = '#241c18'; ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = sel ? '#ffcf70' : '#5b4a3f'; ctx.stroke();
+  ctx.fillStyle = '#8a7565';
+  for (let i = 0; i < 8; i++) {
+    const a = (i * TAU) / 8 + 0.2;
+    ctx.beginPath(); ctx.arc(Math.cos(a) * (r + 4.5), Math.sin(a) * (r + 4.5), 1.8, 0, TAU); ctx.fill();
+  }
+
+  // lens
+  const lg = ctx.createRadialGradient(0, 0, 2, 0, 0, r);
+  if (pw) {
+    lg.addColorStop(0, `rgba(255,220,140,${0.55 + 0.35 * b.closeness})`);
+    lg.addColorStop(1, 'rgba(255,120,30,0.25)');
+  } else {
+    lg.addColorStop(0, 'rgba(60,70,85,0.9)');
+    lg.addColorStop(1, 'rgba(20,24,30,0.95)');
+  }
+  ctx.beginPath(); ctx.arc(0, 0, r - 2, 0, TAU); ctx.fillStyle = lg; ctx.fill();
+
+  // progress ring
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.arc(0, 0, r + 14, 0, TAU); ctx.stroke();
+  if (b.progress > 0) {
+    ctx.strokeStyle = b.done ? '#ffcf70' : `hsl(${lerp(190, 50, b.progress)},100%,62%)`;
+    ctx.beginPath(); ctx.arc(0, 0, r + 14, -Math.PI / 2, -Math.PI / 2 + TAU * b.progress); ctx.stroke();
+  }
+
+  // selection ring
+  if (sel && !b.done) {
+    ctx.setLineDash([6, 6]); ctx.lineDashOffset = -game.clock * 20;
+    ctx.strokeStyle = 'rgba(255,207,112,0.85)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(0, 0, r + 22, 0, TAU); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // cross-filter (rotates)
+  ctx.save();
+  ctx.rotate(rad(b.angle));
+  ctx.lineCap = 'butt';
+  ctx.strokeStyle = 'rgba(15,10,10,0.88)'; ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.moveTo(-(r - 5), 0); ctx.lineTo(r - 5, 0);
+  ctx.moveTo(0, -(r - 5)); ctx.lineTo(0, r - 5);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-(r - 5), -2); ctx.lineTo(r - 5, -2);
+  ctx.moveTo(-2, -(r - 5)); ctx.lineTo(-2, r - 5);
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(r - 5, 0, 5, 0, TAU);
+  ctx.fillStyle = sel ? '#ffcf70' : '#b9a38f'; ctx.fill();
   ctx.restore();
 
-  // completion flash
-  if (b.flash > 0) {
-    ctx.fillStyle = `rgba(255,255,255,${b.flash * 0.6})`;
-    ctx.fillRect(b.x, b.y, b.w, b.h);
-  }
+  // number badge
+  ctx.beginPath(); ctx.arc(-(r + 6), -(r + 6), 11, 0, TAU);
+  ctx.fillStyle = '#1a1411'; ctx.fill();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = '#ffb347'; ctx.stroke();
+  ctx.restore();
+  text(String(b.id + 1), n.x - (r + 6), n.y - (r + 6) + 4, { size: 12, bold: true, align: 'center', color: '#ffb347' });
 
-  // glass edges and highlight (green when done)
-  ctx.strokeStyle = b.done ? '#7dff9a' : 'rgba(220, 240, 255, 0.55)';
-  ctx.lineWidth = b.done ? 3 : 2;
-  ctx.strokeRect(b.x, b.y, b.w, b.h);
-  ctx.fillStyle = 'rgba(255,255,255,0.25)';
-  ctx.fillRect(b.x + 3, b.y + 2, b.w - 6, 2);
-
-  // end caps with rivets
-  ctx.fillStyle = '#4a3326';
-  ctx.fillRect(b.x - 4, b.y - 2, 8, b.h + 4);
-  ctx.fillRect(b.x + b.w - 4, b.y - 2, 8, b.h + 4);
-  ctx.fillStyle = '#b98a5a';
-  for (const cx of [b.x, b.x + b.w]) {
-    ctx.beginPath();
-    ctx.arc(cx, b.y + 5, 1.6, 0, Math.PI * 2);
-    ctx.arc(cx, b.y + b.h - 5, 1.6, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // short status text above the deck (fits narrow bridges)
-  const p = polariscopes[b.source];
-  let label, color;
-  if (b.done) { label = '#' + b.id + ' DONE'; color = '#7dff9a'; }
-  else if (p.inZone) { label = '#' + b.id + ' HOLD...'; color = '#ffd27a'; }
-  else if (p.crusted) { label = '#' + b.id + ' CRUSTED'; color = '#ff9a3c'; }
-  else if (!p.powered) { label = '#' + b.id + ' no power'; color = '#ff6a5a'; }
-  else { label = '#' + b.id + ' find angle'; color = '#c9a07a'; }
-
-  ctx.fillStyle = color;
-  ctx.font = '12px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(label, b.x + b.w / 2, b.y - 8);
-
-  // hold-progress bar just under the deck
-  const bw = Math.min(110, b.w - 20);
-  const bx = b.x + b.w / 2 - bw / 2;
-  const by = b.y + b.h + 5;
-  ctx.fillStyle = 'rgba(0,0,0,0.5)';
-  ctx.fillRect(bx, by, bw, 6);
-  ctx.fillStyle = b.done ? '#7dff9a' : '#ffd27a';
-  ctx.fillRect(bx, by, bw * b.progress, 6);
-  ctx.textAlign = 'left';
+  if (b.shock > 0) text('THERMAL SHOCK!', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ff5040' });
+  else if (!pw && b.blocked) text('BLOCKED', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ffb347' });
+  else if (!pw && levers.enabled) text('NO POWER', n.x, n.y + r + 59, { size: 11, bold: true, align: 'center', color: '#ff6a50' });
 }
 
-function drawBridges() {
-  for (const b of bridges) drawBridge(b);
-}
-
-// ---------- Rising water ----------
-// The water climbs one step every few seconds (level data sets the timing).
-// "level" is the current height in pixels and eases toward "target".
-const water = {
-  enabled: false,
-  interval: 10,        // seconds between rises
-  stepH: 12,           // pixels gained per rise
-  maxSteps: 7,
-  step: 0,             // how many rises have happened
-  timer: 10,           // seconds until the next rise
-  level: 0,            // current water height in pixels (eased)
-  target: 0,           // height the water is rising toward
-  beepSec: 99          // last countdown second that played a warning beep
-};
-
-const steam = [];      // little white puffs where water meets hot slag
-
-function resetWater() {
-  const L = game.levelData;
-  water.enabled = !!(L.hazards && L.hazards.water && L.water);
-  water.interval = water.enabled ? L.water.interval : 10;
-  water.stepH = water.enabled ? L.water.stepH : 12;
-  water.maxSteps = water.enabled ? L.water.maxSteps : 0;
-  water.step = 0;
-  water.timer = water.interval;
-  water.level = 0;
-  water.target = 0;
-  water.beepSec = 99;
-  steam.length = 0;
-}
-
-// y position of the water surface (smaller y = higher up the screen)
-function waterSurfaceY() {
-  return LAYOUT.floorY - water.level;
-}
-
-// how high the tide is, 0 to 1 (drives the water ambience and the music tension)
-function waterFraction() {
-  if (!water.enabled || water.maxSteps === 0) return 0;
-  return Math.min(1, water.level / (water.maxSteps * water.stepH));
-}
-
-function updateWater(dt) {
-  if (!water.enabled) return;
-
-  // the tide only moves while the countdown is running
-  if (!game.timerPaused && !game.complete && !game.timeUp) {
-    if (water.step < water.maxSteps) {
-      water.timer -= dt;
-
-      // beep once a second during the last three seconds
-      const sec = Math.ceil(water.timer);
-      if (sec >= 1 && sec <= 3 && sec !== water.beepSec) {
-        snd('warnBeep');
-        water.beepSec = sec;
-      }
-
-      if (water.timer <= 0) {
-        water.step++;
-        water.target = water.step * water.stepH;
-        water.timer += water.interval;
-        water.beepSec = 99;
-        showToast('The water is rising!');
-        snd('rise');
-
-        // surge: rumble, flash and droplets thrown up along the new surface
-        addShake(3.5);
-        addFlash('120, 180, 255', 0.08);
-        const newSurface = LAYOUT.floorY - water.target;
-        for (let i = 0; i < 12; i++) {
-          spawnSplash(70 + Math.random() * 820, newSurface, 2);
-        }
-      }
-    }
-  }
-
-  // ease toward the target height
-  water.level += (water.target - water.level) * Math.min(1, dt * 3);
-
-  // steam where the water has covered the hot slag
-  if (water.level > LAYOUT.floorY - LAYOUT.pool.y + 2 && Math.random() < dt * 14) {
-    const p = LAYOUT.pool;
-    steam.push({
-      x: p.x + Math.random() * p.w,
-      y: waterSurfaceY(),
-      r: 4 + Math.random() * 6,
-      vy: 20 + Math.random() * 20,
-      life: 1
-    });
-  }
-}
-
-function updateSteam(dt) {
-  for (let i = steam.length - 1; i >= 0; i--) {
-    const s = steam[i];
-    s.y -= s.vy * dt;
-    s.r += dt * 6;
-    s.life -= dt * 0.8;
-    if (s.life <= 0) steam.splice(i, 1);
-  }
-}
-
+/* ===== PHASE 12: Draw water ============================================== */
 function drawWater() {
-  if (water.level < 0.5) return;
-
-  const W = game.width;
-  const top = waterSurfaceY();
-  const bottom = LAYOUT.floorY;
-
-  // water body
-  const g = ctx.createLinearGradient(0, top, 0, bottom);
-  g.addColorStop(0, 'rgba(70, 150, 220, 0.50)');
-  g.addColorStop(1, 'rgba(20, 60, 130, 0.75)');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.moveTo(0, bottom);
-  for (let x = 0; x <= W; x += 8) {
-    const wave = Math.sin(x * 0.03 + game.time * 2) * 2.5 +
-                 Math.sin(x * 0.07 - game.time * 1.5) * 1.5;
-    ctx.lineTo(x, top + wave);
-  }
-  ctx.lineTo(W, bottom);
-  ctx.closePath();
-  ctx.fill();
-
-  // bright surface line
-  ctx.strokeStyle = 'rgba(190, 235, 255, 0.8)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  for (let x = 0; x <= W; x += 8) {
-    const wave = Math.sin(x * 0.03 + game.time * 2) * 2.5 +
-                 Math.sin(x * 0.07 - game.time * 1.5) * 1.5;
-    if (x === 0) ctx.moveTo(x, top + wave);
-    else ctx.lineTo(x, top + wave);
-  }
-  ctx.stroke();
-
-  // steam puffs
-  for (const s of steam) {
-    ctx.globalAlpha = Math.max(0, s.life) * 0.35;
-    ctx.fillStyle = '#e8f4ff';
-    ctx.beginPath();
-    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-}
-
-// vertical tide gauge on the right-hand pillar
-function drawWaterGauge() {
   if (!water.enabled) return;
-
-  const gx = 932, gy = 78, gw = 16, gh = 200;
-  const warn = water.step < water.maxSteps && water.timer <= 3 && !game.timerPaused;
-  const blink = Math.floor(game.time * 5) % 2 === 0;
-
-  ctx.textAlign = 'center';
-  ctx.font = 'bold 11px monospace';
-  ctx.fillStyle = warn && blink ? '#ff6a5a' : '#9fd6ff';
-  ctx.fillText('WATER', gx + gw / 2, gy - 8);
-
-  // gauge frame and fill
-  ctx.fillStyle = 'rgba(0,0,0,0.6)';
-  ctx.fillRect(gx, gy, gw, gh);
-  const frac = water.maxSteps ? water.level / (water.maxSteps * water.stepH) : 0;
-  ctx.fillStyle = '#4aa0ec';
-  ctx.fillRect(gx, gy + gh * (1 - frac), gw, gh * frac);
-
-  // one tick per step
-  ctx.fillStyle = 'rgba(0,0,0,0.6)';
-  for (let i = 1; i < water.maxSteps; i++) {
-    ctx.fillRect(gx, gy + gh * (1 - i / water.maxSteps) - 1, gw, 2);
+  const t = game.clock;
+  const y = water.y;
+  const g = ctx.createLinearGradient(0, y, 0, H);
+  g.addColorStop(0, 'rgba(70,160,255,0.55)');
+  g.addColorStop(1, 'rgba(10,40,110,0.88)');
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 12) {
+    ctx.lineTo(x, y + Math.sin(x * 0.03 + t * 2) * 3 + Math.sin(x * 0.07 - t * 1.3) * 2);
   }
-  ctx.strokeStyle = warn && blink ? '#ff6a5a' : '#7a5a42';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(gx, gy, gw, gh);
+  ctx.lineTo(W, H); ctx.closePath();
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = 'rgba(190,230,255,0.7)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 12) {
+    const yy = y + Math.sin(x * 0.03 + t * 2) * 3 + Math.sin(x * 0.07 - t * 1.3) * 2;
+    if (x === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+  }
+  ctx.stroke();
 
-  // countdown to the next rise
-  ctx.font = '11px monospace';
-  ctx.fillStyle = warn && blink ? '#ff6a5a' : '#c9e8ff';
-  if (water.step >= water.maxSteps) ctx.fillText('MAX', gx + gw / 2, gy + gh + 16);
-  else ctx.fillText('+' + Math.ceil(water.timer) + 's', gx + gw / 2, gy + gh + 16);
-  ctx.textAlign = 'left';
-}
-
-// ---------- Control levers ----------
-// Every lamp needs power. Pulling a lever (click it, or press F / Space for the
-// selected filter) lights the lamp for powerTime seconds. The levers stand on posts
-// of different heights, so the rising water drowns them one after another.
-// A drowned lever cannot be pulled any more: finish its bridge before the lamp dies.
-const leverCfg = { enabled: false, powerTime: 9 };
-const levers = [];
-
-function setupLevers() {
-  const L = game.levelData;
-  levers.length = 0;
-  leverCfg.enabled = !!(L.hazards && L.hazards.levers && L.levers);
-  if (!leverCfg.enabled) return;
-
-  leverCfg.powerTime = L.levers.powerTime;
-  const stepH = L.water ? L.water.stepH : 12;
-
-  for (let i = 0; i < L.nodes.length; i++) {
-    const s = L.levers.drownSteps[i];
-    // head sits just below the water surface reached at step s, so it goes under exactly then
-    const y = LAYOUT.floorY - stepH * s + 4;
-    const x = L.nodes[i].x;
-    levers.push({
-      node: i,
-      x, y,
-      power: 0,                 // 1 = just pulled, drains to 0
-      handle: 0,                // smoothed handle position (follows power)
-      submerged: false,
-      hit: { x: x - 22, y: y - 14, w: 56, h: 28 }
-    });
+  // dashed preview of where the surface will be after the next tick
+  if (levers.enabled && isPlaying()) {
+    const warn = water.timer <= levers.warnTime;
+    const blink = warn && Math.floor(performance.now() / 200) % 2 === 0;
+    ctx.setLineDash([10, 8]);
+    ctx.strokeStyle = blink ? 'rgba(255,80,64,0.9)' : `rgba(150,210,255,${warn ? 0.55 : 0.22})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(0, water.targetY - water.step); ctx.lineTo(W, water.targetY - water.step); ctx.stroke();
+    ctx.setLineDash([]);
   }
 }
 
-function pullLever(i) {
-  const L = levers[i];
-  if (!L) return;
-  if (bridges[i].done) { showToast('Bridge #' + (i + 1) + ' is already done'); snd('denied'); return; }
-  if (L.submerged) { showToast('Lever #' + (i + 1) + ' is underwater!'); snd('denied'); return; }
-  L.power = 1;
-
-  // little spark burst and ring at the handle
-  snd('pull');
-  addRing(L.x + 10, L.y - 6, '125, 255, 154', 26, 0.35, 2);
-  burstSparks(L.x + 10, L.y - 6, 7);
-}
-
-// is the next water rise going to drown this lever?
-function leverIsNextToDrown(L) {
-  if (!water.enabled || water.step >= water.maxSteps) return false;
-  const nextSurface = LAYOUT.floorY - (water.step + 1) * water.stepH;
-  return nextSurface <= L.y;
-}
-
-function updateLevers(dt) {
-  if (!leverCfg.enabled) return;
-
-  const running = !game.complete && !game.timeUp && !game.timerPaused;
-
-  // pull the selected lever with F or Space
-  if (wasPressed('KeyF', 'Space')) pullLever(selected);
-
-  // or click a lever directly (this also selects its filter)
-  for (let i = 0; i < levers.length; i++) {
-    if (input.mouse.clicked && overRect(levers[i].hit)) {
-      selected = i;
-      pullLever(i);
-    }
-  }
-
-  for (let i = 0; i < levers.length; i++) {
-    const L = levers[i];
-
-    // water reaches the lever head
-    const under = waterSurfaceY() <= L.y;
-    if (under && !L.submerged) {
-      L.submerged = true;
-      snd('drown');
-      burstSparks(L.x, L.y, 16);
-      spawnSplash(L.x, waterSurfaceY(), 8);
-      addRing(L.x, L.y, '160, 220, 255', 40, 0.5, 2);
-      addShake(2);
-      if (!bridges[i].done) showToast('Lever #' + (i + 1) + ' is underwater!');
-    }
-
-    // power slowly drains while the clock runs
-    if (running) L.power = Math.max(0, L.power - dt / leverCfg.powerTime);
-
-    // handle follows the power level
-    L.handle += (L.power - L.handle) * Math.min(1, dt * 10);
-
-    // a shorted lever that still has charge crackles
-    if (L.submerged && L.power > 0 && Math.random() < dt * 8) burstSparks(L.x, L.y - 6, 2);
-
-    // lamp is lit while there is power (a finished bridge no longer needs one)
-    const p = polariscopes[i];
-    p.powered = bridges[i].done || L.power > 0;
-    p.inZone = p.powered && !p.crusted && p.align >= CONFIG.zone;
-  }
-
-  // lose early when every bridge still unfinished has a dead, drowned lever
-  if (!game.complete && !game.timeUp) {
-    let pending = 0;
-    let doomed = 0;
-    for (let i = 0; i < bridges.length; i++) {
-      if (bridges[i].done) continue;
-      pending++;
-      if (levers[i].submerged && levers[i].power <= 0) doomed++;
-    }
-    if (pending > 0 && doomed === pending) game.floodFail = true;
-  }
-}
-
+/* ===== PHASE 13: Draw levers + lever HUD ================================= */
 function drawLevers() {
-  if (!leverCfg.enabled) return;
-
-  for (let i = 0; i < levers.length; i++) {
-    const L = levers[i];
-    const done = bridges[i].done;
-    const nextDrown = !L.submerged && !done && leverIsNextToDrown(L);
-    const urgent = nextDrown && water.timer <= 3 && !game.timerPaused;
-    const blink = Math.floor(game.time * 6) % 2 === 0;
-    const needsPull = i === selected && !done && !L.submerged && L.power <= 0;
-
-    // post and base plate
-    ctx.fillStyle = '#3a2c24';
-    ctx.fillRect(L.x - 3, L.y + 10, 6, LAYOUT.floorY - 4 - (L.y + 10));
-    ctx.fillStyle = '#4a3326';
-    ctx.fillRect(L.x - 12, LAYOUT.floorY - 8, 24, 6);
-
-    // control box
-    ctx.fillStyle = '#2a1d16';
-    ctx.fillRect(L.x - 17, L.y - 10, 34, 20);
-    let border = '#7a5a42';
-    if (done) border = '#4aa86a';
-    else if (urgent && blink) border = '#ff4a3a';
-    else if (needsPull && blink) border = '#ffd27a';
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(L.x - 17, L.y - 10, 34, 20);
-
-    // number tag
-    ctx.fillStyle = done ? '#7dff9a' : '#c9a07a';
-    ctx.font = 'bold 10px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText(done ? 'OK' : '#' + (i + 1), L.x - 14, L.y + 1);
-
-    // power bar
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(L.x - 14, L.y + 4, 28, 4);
-    ctx.fillStyle = L.power > 0.3 ? '#7dff9a' : '#ffb347';
-    ctx.fillRect(L.x - 14, L.y + 4, 28 * L.power, 4);
-
-    // handle swings from down-right (off) to up-right (on)
-    const ang = 0.6 - 1.2 * L.handle;
-    const px = L.x + 5, py = L.y - 2;
-    const ex = px + Math.cos(ang) * 16;
-    const ey = py + Math.sin(ang) * 16;
-    ctx.strokeStyle = '#b9a58f';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(px, py);
-    ctx.lineTo(ex, ey);
-    ctx.stroke();
-    ctx.fillStyle = L.submerged ? '#7a6a60' : (L.power > 0 ? '#7dff9a' : '#ff6a5a');
-    ctx.beginPath();
-    ctx.arc(ex, ey, 4, 0, Math.PI * 2);
-    ctx.fill();
-
-    // red "!" above the lever that the next rise will drown
-    if (nextDrown) {
-      ctx.fillStyle = urgent && blink ? '#ff4a3a' : '#ff9a7a';
-      ctx.font = 'bold 14px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText('!', L.x, L.y - 16);
-      ctx.textAlign = 'left';
-    }
-  }
-}
-
-// ---------- Cooling slag crusts ----------
-// A crust forms on a filter: first a short warning while a molten glob falls from the
-// ceiling, then it lands and jams the filter. While jammed, that bridge cannot progress
-// and the filter is knocked to a new angle (forced repositioning). Spinning the filter
-// fast wears the crust down and cracks it. If it is left alone it hardens and costs time.
-// Cracking it knocks the filter again, so the player has to re-aim.
-const crustCfg = { enabled: false, timer: 14, firstDelay: 14, interval: 18, warn: 2.5, life: 8, hp: 3.2, penalty: 3, maxActive: 2 };
-const crusts = [];
-const GLOB_FALL = 0.8;                       // seconds the molten glob takes to fall
-
-function setupCrusts() {
-  const L = game.levelData;
-  crusts.length = 0;
-  crustCfg.enabled = !!(L.hazards && L.hazards.crusts && L.crusts);
-  if (!crustCfg.enabled) return;
-  Object.assign(crustCfg, L.crusts);
-  crustCfg.timer = L.crusts.firstDelay;
-}
-
-// knock a filter to a new angle and drop any mouse drag on it
-function kickFilter(p, minRad, maxRad) {
-  const sign = Math.random() < 0.5 ? -1 : 1;
-  p.angle = (p.angle + sign * (minRad + Math.random() * (maxRad - minRad)) + Math.PI * 4) % (Math.PI * 2);
-  p.dragging = false;
-  p.lastTick = p.angle;                      // no rotation clicks for a knock
-}
-
-// where the falling glob is, 0..1 of its fall (null before it starts falling)
-function globProgress(c) {
-  const start = crustCfg.warn - GLOB_FALL;
-  if (c.t <= start) return null;
-  return Math.min(1, (c.t - start) / GLOB_FALL);
-}
-
-function globY(u, p) {
-  return lerp(LAYOUT.ceilingY + 12, p.y - 10, u * u);
-}
-
-function spawnCrust() {
-  if (crusts.length >= crustCfg.maxActive) return;
-
-  // candidates: unfinished bridges that have no crust yet
-  const candidates = [];
-  for (let i = 0; i < bridges.length; i++) {
-    if (bridges[i].done) continue;
-    if (crusts.some(c => c.node === i)) continue;
-    candidates.push(i);
-  }
-  if (candidates.length === 0) return;
-
-  // often pick the filter the player is working on, so they must react quickly
-  let node;
-  if (candidates.includes(selected) && Math.random() < 0.6) node = selected;
-  else node = candidates[Math.floor(Math.random() * candidates.length)];
-
-  const shape = [];
-  for (let k = 0; k < 18; k++) shape.push(0.92 + Math.random() * 0.25);
-
-  crusts.push({
-    node,
-    state: 'warn',
-    t: 0,
-    hp: crustCfg.hp,
-    lastAngle: 0,
-    hit: 0,                 // flashes while the player is wearing it down
-    chipCool: 0,            // pause between chip sounds
-    globSnd: false,         // has the falling-glob sound played yet
-    shape
-  });
-  snd('crustWarn');
-  showToast('Slag crust forming on #' + (node + 1) + '!');
-}
-
-function updateCrusts(dt) {
-  for (const p of polariscopes) p.crusted = false;
-  if (!crustCfg.enabled) return;
-
-  const running = !game.complete && !game.timeUp && !game.timerPaused;
-
-  // spawn timer
-  if (running) {
-    crustCfg.timer -= dt;
-    if (crustCfg.timer <= 0) {
-      spawnCrust();
-      crustCfg.timer += crustCfg.interval;
-    }
-  }
-
-  for (let i = crusts.length - 1; i >= 0; i--) {
-    const c = crusts[i];
-    const p = polariscopes[c.node];
-
-    // a finished bridge no longer needs its crust
-    if (bridges[c.node].done) { crusts.splice(i, 1); continue; }
-
-    if (c.state === 'active') p.crusted = true;
-    if (!running) continue;
-
-    c.t += dt;
-    c.hit = Math.max(0, c.hit - dt * 4);
-    c.chipCool = Math.max(0, c.chipCool - dt);
-
-    if (c.state === 'warn') {
-      // a trail of embers follows the falling glob
-      const u = globProgress(c);
-      if (u !== null) {
-        if (!c.globSnd) { c.globSnd = true; snd('globFall'); }
-        if (Math.random() < 0.8) {
-          addParticle({
-            x: p.x + (Math.random() - 0.5) * 6, y: globY(u, p),
-            vx: (Math.random() - 0.5) * 20, vy: (Math.random() - 0.5) * 20,
-            life: 0.4, size: 2, color: '#ffb347', add: true, round: true
-          });
-        }
-      }
-
-      if (c.t >= crustCfg.warn) {
-        // the crust lands: jam the filter and knock it to a new angle
-        c.state = 'active';
-        c.t = 0;
-        kickFilter(p, 1.0, 2.2);
-        c.lastAngle = p.angle;
-        p.crusted = true;
-        snd('crustLand');
-        burstSparks(p.x, p.y, 14);
-        spawnDebris(p.x, p.y - 10, 18, 0);
-        addRing(p.x, p.y, '255, 150, 50', 74, 0.5, 4);
-        addShake(5);
-        addFlash('255, 140, 40', 0.22);
-        showToast('Crust jammed #' + (c.node + 1) + '! Spin the filter!');
-      }
-    } else {
-      // every bit of rotation wears the crust down
-      const d = Math.abs(angleDiff(p.angle, c.lastAngle));
-      c.lastAngle = p.angle;
-      if (d > 0.002) {
-        c.hp -= d;
-        c.hit = 1;
-        if (c.chipCool <= 0) { snd('chip'); c.chipCool = 0.09; }
-        // chips fly off while it is being worn down
-        if (Math.random() < 0.5) spawnDebris(p.x, p.y, 1, Math.min(1, c.t / crustCfg.life));
-      }
-
-      if (c.hp <= 0) {
-        // cracked: it falls away in pieces and knocks the filter off its angle again
-        const cooled = Math.min(1, c.t / crustCfg.life);
-        snd('crack');
-        spawnDebris(p.x, p.y, 28, cooled);
-        burstSparks(p.x, p.y, 10);
-        addRing(p.x, p.y, '255, 220, 150', 80, 0.5, 3);
-        addShake(3.5);
-        addFlash('255, 220, 160', 0.12);
-        kickFilter(p, 0.4, 0.9);
-        p.crusted = false;
-        crusts.splice(i, 1);
-        showToast('Crust cracked! Re-aim #' + (c.node + 1));
-      } else if (c.t >= crustCfg.life) {
-        // hardened: time penalty, grey dust and another knock
-        game.timeLeft -= crustCfg.penalty;
-        snd('harden');
-        spawnDebris(p.x, p.y, 16, 1);
-        addRing(p.x, p.y, '255, 90, 70', 70, 0.5, 3);
-        addShake(4);
-        addFlash('255, 60, 40', 0.2);
-        kickFilter(p, 1.0, 2.2);
-        p.crusted = false;
-        crusts.splice(i, 1);
-        showToast('Crust hardened! -' + crustCfg.penalty + 's');
-      }
-    }
-  }
-}
-
-function drawCrusts() {
-  for (const c of crusts) {
-    const p = polariscopes[c.node];
-
-    if (c.state === 'warn') {
-      // pulsing orange warning ring while the crust forms
-      const pulse = 0.5 + 0.5 * Math.sin(game.time * 12);
-      ctx.strokeStyle = `rgba(255, 120, 30, ${0.4 + pulse * 0.5})`;
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r + 12 + pulse * 4, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.textAlign = 'center';
-      ctx.font = 'bold 10px monospace';
-      ctx.fillStyle = pulse > 0.5 ? '#ff9a3c' : '#ffd27a';
-      ctx.fillText('CRUST FORMING', p.x, p.y + p.r + 76);
-      ctx.textAlign = 'left';
-
-      // the molten glob falling from the ceiling toward the filter
-      const u = globProgress(c);
-      if (u !== null) {
-        const gy = globY(u, p);
-        const tail = ctx.createLinearGradient(0, gy - 40, 0, gy);
-        tail.addColorStop(0, 'rgba(255, 140, 40, 0)');
-        tail.addColorStop(1, 'rgba(255, 170, 60, 0.7)');
-        ctx.fillStyle = tail;
-        ctx.fillRect(p.x - 4, gy - 40, 8, 40);
-
-        const glow = ctx.createRadialGradient(p.x, gy, 1, p.x, gy, 14);
-        glow.addColorStop(0, '#fff2b0');
-        glow.addColorStop(0.4, '#ff9a3c');
-        glow.addColorStop(1, 'rgba(255, 100, 20, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(p.x, gy, 14, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      continue;
-    }
-
-    // active crust: a lumpy blob over the glass that cools from orange to grey
-    const cool = Math.min(1, c.t / crustCfg.life);
-    const damage = 1 - Math.max(0, c.hp) / crustCfg.hp;
-    const shake = c.hit * 2.5;
-    const cx = p.x + Math.sin(game.time * 70) * shake;
-    const cy = p.y + Math.cos(game.time * 63) * shake;
-    const R = p.r + 3;
-
-    const hotR = Math.round(lerp(255, 78, cool));
-    const hotG = Math.round(lerp(130, 66, cool));
-    const hotB = Math.round(lerp(40, 60, cool));
-
+  if (!levers.enabled) return;
+  for (const l of levers.list) {
+    const selected = game.selected === l.bridge;
+    // pedestal
+    ctx.fillStyle = '#2b221d'; ctx.fillRect(l.x - 8, l.y, 16, H - l.y);
+    ctx.fillStyle = '#3d3029'; ctx.fillRect(l.x - 8, l.y, 3, H - l.y);
+    // base plate
+    ctx.fillStyle = '#4a3d35'; ctx.fillRect(l.x - 22, l.y - 6, 44, 10);
+    ctx.fillStyle = '#6a574a'; ctx.fillRect(l.x - 22, l.y - 6, 44, 2);
+    // status lamp
+    const ok = l.on && !l.submerged;
+    ctx.beginPath(); ctx.arc(l.x + 15, l.y - 1, 3, 0, TAU);
+    ctx.fillStyle = l.submerged ? '#444' : (ok ? '#6dff8a' : '#ff5040'); ctx.fill();
+    // handle (tilts when on)
     ctx.save();
-    if (cool < 0.6) {
-      ctx.shadowColor = 'rgba(255, 120, 30, 0.9)';
-      ctx.shadowBlur = 16 * (1 - cool);
-    }
-    const g = ctx.createRadialGradient(cx - 6, cy - 6, 4, cx, cy, R + 4);
-    g.addColorStop(0, `rgb(${hotR}, ${hotG}, ${hotB})`);
-    g.addColorStop(1, `rgb(${Math.round(hotR * 0.45)}, ${Math.round(hotG * 0.45)}, ${Math.round(hotB * 0.45)})`);
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    for (let k = 0; k < c.shape.length; k++) {
-      const a = (k / c.shape.length) * Math.PI * 2;
-      const rr = R * c.shape[k];
-      const x = cx + Math.cos(a) * rr;
-      const y = cy + Math.sin(a) * rr;
-      if (k === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = '#1a1210';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-
-    // glowing cracks appear as the crust is worn down
-    const cracks = Math.floor(damage * 8);
-    ctx.strokeStyle = 'rgba(255, 210, 120, 0.9)';
-    ctx.lineWidth = 1.6;
-    for (let j = 0; j < cracks; j++) {
-      const a = j * 0.8 + 0.4;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + Math.cos(a) * R * 0.9, cy + Math.sin(a) * R * 0.9);
-      ctx.stroke();
-    }
+    ctx.globalAlpha = l.submerged ? 0.5 : 1;
+    ctx.translate(l.x, l.y - 6);
+    ctx.rotate(l.on ? -0.5 : 0.5);
+    ctx.fillStyle = l.on ? '#ffb347' : '#7a6a60';
+    ctx.fillRect(-4, -(l.h - 6), 8, l.h - 6);
+    ctx.beginPath(); ctx.arc(0, -(l.h - 6), 8, 0, TAU);
+    ctx.fillStyle = l.submerged ? '#555' : (l.on ? '#ff7a1a' : '#a33'); ctx.fill();
     ctx.restore();
-
-    // bars under the filter: crack progress (orange) and time before it hardens (grey)
-    const bw = 70;
-    const bx = p.x - bw / 2;
-    const by = p.y + p.r + 62;
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(bx, by, bw, 6);
-    ctx.fillStyle = '#ffb347';
-    ctx.fillRect(bx, by, bw * damage, 6);
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(bx, by + 8, bw, 4);
-    ctx.fillStyle = cool > 0.7 ? '#ff6a5a' : '#9a8a80';
-    ctx.fillRect(bx, by + 8, bw * (1 - cool), 4);
-
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 10px monospace';
-    ctx.fillStyle = Math.floor(game.time * 5) % 2 === 0 ? '#ffd27a' : '#ff9a3c';
-    ctx.fillText('SPIN IT!', p.x, by + 24);
-    ctx.textAlign = 'left';
+    // number badge
+    ctx.beginPath(); ctx.arc(l.x, l.y + 24, 10, 0, TAU);
+    ctx.fillStyle = '#1a1411'; ctx.fill();
+    ctx.lineWidth = selected ? 2.5 : 1.2;
+    ctx.strokeStyle = selected ? '#ffcf70' : '#8a7565'; ctx.stroke();
+    text(String(l.id + 1), l.x, l.y + 28, { size: 12, bold: true, align: 'center', color: '#ddd' });
+    if (l.submerged) text('SUBMERGED', l.x, l.y - l.h - 12, { size: 11, bold: true, align: 'center', color: '#6cf' });
   }
 }
 
-// ---------- Tutorial (Level 1 hints) ----------
-// A short chain of steps that teaches the mechanic. Each step names the filter
-// to focus on and the message to show. The timer waits until bridge 1 is done.
-const TUTORIAL_STEPS = [
-  { focus: 0, text: 'Click filter #1 and drag it, or press A / D to rotate it.' },
-  { focus: 0, text: 'Turn until the meter passes the white tick and the ring turns green.' },
-  { focus: 0, text: 'Hold the ring green until the bridge bar fills.' },
-  { focus: 1, text: 'Bridge 1 done! The timer starts now. Press 2 or Tab to pick filter #2.' },
-  { focus: 1, text: 'Rotate filter #2 into its green zone. Small, slow turns work best.' },
-  { focus: 2, text: 'Last one! Press 3 or Tab and highlight bridge #3.' }
-];
-const TUTORIAL_DONE = TUTORIAL_STEPS.length;      // step number when the tutorial is over
-
-const tutorial = { active: false, step: 0, moved: 0, prev: 0 };
-
-function resetTutorial() {
-  tutorial.active = !!game.levelData.hints;
-  tutorial.step = 0;
-  tutorial.moved = 0;
-  tutorial.prev = 0;
-  game.timerPaused = tutorial.active;
-}
-
-function updateTutorial(dt) {
-  const T = tutorial;
-  if (!T.active) return;
-
-  const p0 = polariscopes[0];
-
-  // how far has the player turned filter #1 so far?
-  T.moved += Math.abs(angleDiff(p0.angle, T.prev));
-  T.prev = p0.angle;
-
-  if (T.step === 0 && (T.moved > 0.35 || p0.inZone)) T.step = 1;
-  if (T.step === 1 && (p0.inZone || bridges[0].done)) T.step = 2;
-  if (T.step === 2 && bridges[0].done) T.step = 3;
-  if (T.step === 3 && selected === 1) T.step = 4;
-  if (T.step >= 3 && T.step <= 4 && bridges[1].done) T.step = 5;
-  if (T.step === 5 && bridges[2].done) T.step = TUTORIAL_DONE;
-  if (game.complete) T.step = TUTORIAL_DONE;
-
-  // the countdown only starts once the first bridge is finished
-  game.timerPaused = T.step < 3;
-}
-
-function tutorialVisible() {
-  return tutorial.active && tutorial.step < TUTORIAL_DONE && game.state === 'playing';
-}
-
-// pulsing ring and a turn-direction arrow on the filter the tutorial is talking about
-function drawTutorialFocus() {
-  if (!tutorialVisible()) return;
-  const p = polariscopes[TUTORIAL_STEPS[tutorial.step].focus];
-  if (!p) return;
-
-  // pulsing ring
-  const pulse = 0.5 + 0.5 * Math.sin(game.time * 5);
-  ctx.strokeStyle = `rgba(255, 210, 122, ${0.45 + pulse * 0.45})`;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, p.r + 16 + pulse * 4, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // direction arrow: shows which way to turn (only while the filter is outside its zone)
-  if (p.inZone) return;
-  if (tutorial.step === 3 || tutorial.step === 2) return;
-
-  // filters repeat every 180 deg, so work with doubled angles to find the short way round
-  const need = -angleDiff(2 * (p.angle - p.target), 0) / 2;     // radians, -90 to +90 deg
-  const dir = need >= 0 ? 1 : -1;
-  const R = p.r + 24;
-  const start = -dir * 0.7;
-  const end = dir * 0.7;
-
-  ctx.strokeStyle = '#ffd27a';
-  ctx.fillStyle = '#ffd27a';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, R, start, end, dir < 0);
-  ctx.stroke();
-
-  // arrow head at the end of the arc
-  const tx = p.x + Math.cos(end) * R;
-  const ty = p.y + Math.sin(end) * R;
-  const tanX = -Math.sin(end) * dir;
-  const tanY = Math.cos(end) * dir;
-  const norX = Math.cos(end);
-  const norY = Math.sin(end);
-  ctx.beginPath();
-  ctx.moveTo(tx + tanX * 6, ty + tanY * 6);
-  ctx.lineTo(tx - tanX * 6 + norX * 7, ty - tanY * 6 + norY * 7);
-  ctx.lineTo(tx - tanX * 6 - norX * 7, ty - tanY * 6 - norY * 7);
-  ctx.closePath();
-  ctx.fill();
-}
-
-// hint banner under the HUD
-function drawTutorialPanel() {
-  if (!tutorialVisible()) return;
-  const W = game.width;
-  const step = TUTORIAL_STEPS[tutorial.step];
-
-  const pw = 700, ph = 44;
-  const px = W / 2 - pw / 2, py = 44;
-  ctx.fillStyle = 'rgba(20, 10, 5, 0.9)';
-  ctx.fillRect(px, py, pw, ph);
-  ctx.strokeStyle = '#ffd27a';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(px, py, pw, ph);
-
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffe9c0';
-  ctx.font = '14px monospace';
-  ctx.fillText(step.text, W / 2, py + 19);
-
-  // progress dots
-  for (let i = 0; i < TUTORIAL_STEPS.length; i++) {
-    ctx.fillStyle = i < tutorial.step ? '#7dff9a' : (i === tutorial.step ? '#ffd27a' : '#5a4636');
-    ctx.beginPath();
-    ctx.arc(W / 2 + (i - (TUTORIAL_STEPS.length - 1) / 2) * 16, py + 34, 3.5, 0, Math.PI * 2);
-    ctx.fill();
+function drawLeverHUD() {
+  if (!levers.enabled || !water.enabled) return;
+  const t = Math.max(0, water.timer);
+  const warn = t <= levers.warnTime && isPlaying();
+  const blink = warn && Math.floor(performance.now() / 200) % 2 === 0;
+  text(`WATER RISES IN ${t.toFixed(1)}s`, W - 16, 60, {
+    size: 15, bold: true, align: 'right',
+    color: blink ? '#ff4040' : (warn ? '#ffb347' : '#9ad'),
+  });
+  const bw = 160, bx = W - 16 - bw, by = 66;
+  ctx.fillStyle = '#222'; ctx.fillRect(bx, by, bw, 7);
+  ctx.fillStyle = warn ? '#ff4040' : '#4aa3ff';
+  ctx.fillRect(bx, by, bw * clamp(t / water.interval, 0, 1), 7);
+  if (water.flash > 0) {
+    ctx.fillStyle = `rgba(80,160,255,${water.flash * 0.35})`;
+    ctx.fillRect(0, 0, W, H);
   }
-  ctx.textAlign = 'left';
 }
 
-// ---------- Hazard briefing (Level 2) ----------
-const INTRO_SECONDS = 7;
-
-function introVisible() {
-  return game.state === 'playing' && !!game.levelData.intro && game.introTime < INTRO_SECONDS;
-}
-
-function drawIntroPanel() {
-  if (!introVisible()) return;
-  const W = game.width;
-  const lines = game.levelData.intro;
-
-  // fade out during the last second
-  const a = Math.min(1, (INTRO_SECONDS - game.introTime) * 1.2);
-  const pw = 640, ph = 84;
-  const px = W / 2 - pw / 2, py = 44;
-
-  ctx.globalAlpha = a;
-  ctx.fillStyle = 'rgba(20, 10, 5, 0.92)';
-  ctx.fillRect(px, py, pw, ph);
-  ctx.strokeStyle = '#ff9a3c';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(px, py, pw, ph);
-
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffb066';
-  ctx.font = 'bold 13px monospace';
-  ctx.fillText(game.levelData.name.toUpperCase() + ' - HAZARDS', W / 2, py + 19);
-  ctx.fillStyle = '#ffe9c0';
-  ctx.font = '13px monospace';
-  for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], W / 2, py + 40 + i * 17);
-  }
-  ctx.textAlign = 'left';
-  ctx.globalAlpha = 1;
-}
-
-// ---------- HUD ----------
-function showToast(text) {
-  game.toast.text = text;
-  game.toast.life = 2.2;
-}
-
-function formatTime(sec) {
-  const s = Math.max(0, Math.ceil(sec));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
-}
-
-function updateHUD(dt) {
-  // countdown runs only while the level is being played (and not paused by the tutorial)
-  if (game.state === 'playing' && !game.complete && !game.timeUp && !game.timerPaused) {
-    game.timeLeft -= dt;
-  }
-  // a hardened crust can push the clock below zero, so check every frame
-  if (game.state === 'playing' && !game.complete && !game.timeUp && game.timeLeft <= 0) {
-    game.timeLeft = 0;
-    game.timeUp = true;
-  }
-  game.toast.life = Math.max(0, game.toast.life - dt);
+/* ===== PHASE 7: HUD (progress, timer, level) ============================= */
+function text(str, x, y, o = {}) {
+  ctx.save();
+  ctx.font = `${o.bold ? 'bold ' : ''}${o.size || 14}px "Courier New", monospace`;
+  ctx.textAlign = o.align || 'left';
+  ctx.textBaseline = o.baseline || 'alphabetic';
+  ctx.globalAlpha = o.alpha === undefined ? 1 : o.alpha;
+  if (o.shadow) { ctx.shadowColor = o.shadow; ctx.shadowBlur = o.blur || 12; }
+  ctx.fillStyle = o.color || '#fff';
+  ctx.fillText(str, x, y);
+  ctx.restore();
 }
 
 function drawHUD() {
-  const W = game.width;
+  const L = game.level;
+  ctx.fillStyle = 'rgba(8,4,3,0.80)'; ctx.fillRect(0, 0, W, 38);
+  ctx.fillStyle = 'rgba(255,150,60,0.35)'; ctx.fillRect(0, 38, W, 2);
 
-  // top bar sits inside the ceiling beam
-  ctx.fillStyle = 'rgba(10, 6, 4, 0.9)';
-  ctx.fillRect(0, 0, W, LAYOUT.ceilingY - 4);
-  ctx.fillStyle = '#ff7a1a';
-  ctx.fillRect(0, LAYOUT.ceilingY - 5, W, 1);
+  text(`LEVEL ${game.levelIndex + 1}`, 16, 25, { size: 16, bold: true, color: '#ffb347' });
+  text(L.name.toUpperCase(), 104, 25, { size: 14, color: '#e8d6c4' });
 
-  ctx.textBaseline = 'middle';
-  const cy = (LAYOUT.ceilingY - 5) / 2;
+  const lit = bridges.filter((b) => b.done).length;
+  const prog = bridges.reduce((s, b) => s + (b.done ? 1 : b.progress), 0) / bridges.length;
+  text(`LIT ${lit}/${bridges.length}`, 330, 25, { size: 14, bold: true, color: '#ffcf70' });
+  ctx.fillStyle = '#2a1f1a'; ctx.fillRect(410, 14, 200, 12);
+  ctx.fillStyle = `hsl(${lerp(190, 48, prog)},100%,60%)`; ctx.fillRect(410, 14, 200 * prog, 12);
+  ctx.strokeStyle = '#6b5648'; ctx.lineWidth = 1; ctx.strokeRect(410.5, 14.5, 199, 11);
 
-  // level + selected filter (left)
-  ctx.font = 'bold 16px monospace';
-  ctx.fillStyle = '#ffb066';
-  ctx.fillText('LEVEL ' + game.level, 16, cy);
-  ctx.font = '13px monospace';
-  ctx.fillStyle = '#c9a07a';
-  ctx.fillText('Filter #' + (selected + 1), 112, cy);
+  const sel = bridges[game.selected];
+  if (sel) text(`FILTER ${sel.id + 1}: ${Math.round(sel.angle)}\u00B0`, 640, 25, { size: 13, color: '#9fd8ff' });
 
-  // progress bar (center): one segment per bridge, partial fill while holding
-  const barW = 300, barH = 16;
-  const barX = W / 2 - barW / 2;
-  const barY = cy - barH / 2;
-  ctx.fillStyle = 'rgba(255,255,255,0.08)';
-  ctx.fillRect(barX, barY, barW, barH);
-
-  let sum = 0;
-  for (const b of bridges) sum += b.done ? 1 : b.progress;
-  const frac = bridges.length ? sum / bridges.length : 0;
-  ctx.fillStyle = game.complete ? '#7dff9a' : '#ffb347';
-  ctx.fillRect(barX, barY, barW * frac, barH);
-
-  // segment dividers
-  ctx.fillStyle = 'rgba(0,0,0,0.6)';
-  for (let i = 1; i < bridges.length; i++) {
-    ctx.fillRect(barX + (barW * i) / bridges.length - 1, barY, 2, barH);
-  }
-  ctx.strokeStyle = '#7a5a42';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(barX, barY, barW, barH);
-
-  ctx.textAlign = 'center';
-  ctx.font = 'bold 12px monospace';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText('BRIDGES ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, cy + 1);
-
-  // timer (right): grey while paused, flashes red when under 15 seconds
-  ctx.textAlign = 'right';
-  ctx.font = 'bold 18px monospace';
-  const low = game.timeLeft < 15 && !game.complete && !game.timerPaused;
-  const blink = Math.floor(game.time * 4) % 2 === 0;
-  if (game.timerPaused) ctx.fillStyle = '#8a6a50';
-  else if (low) ctx.fillStyle = blink ? '#ff4a3a' : '#ffb0a0';
-  else ctx.fillStyle = '#ffd27a';
-  ctx.fillText('TIME ' + formatTime(game.timeLeft) + (game.timerPaused ? ' (paused)' : ''), W - 16, cy);
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-
-  // water gauge (only on levels with rising water)
-  drawWaterGauge();
-
-  // controls hint (bottom, over the floor)
-  ctx.font = '12px monospace';
-  ctx.fillStyle = '#8a6a50';
-  ctx.textAlign = 'center';
-  let hint = 'Drag / wheel / A-D: rotate     1-' + polariscopes.length + ', Tab, Q, E: select     Esc: menu';
-  if (leverCfg.enabled) {
-    hint = 'Rotate: drag / A-D     Select: 1-' + polariscopes.length + ' / Tab     Power: F, Space or click lever     Esc: menu';
-  }
-  ctx.fillText(hint, W / 2, game.height - 14);
-  ctx.textAlign = 'left';
-
-  // toast message (bridge completed, level name, etc.); sits below any banner that is showing
-  if (game.toast.life > 0) {
-    let ty = 52;
-    if (tutorialVisible()) ty = 94;
-    else if (introVisible()) ty = 134;
-    const a = Math.min(1, game.toast.life * 2);
-    ctx.globalAlpha = a;
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(W / 2 - 160, ty, 320, 28);
-    ctx.fillStyle = '#7dff9a';
-    ctx.font = 'bold 14px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(game.toast.text, W / 2, ty + 19);
-    ctx.textAlign = 'left';
-    ctx.globalAlpha = 1;
-  }
+  const low = game.timeLeft < 10 && isPlaying();
+  text(`TIME ${Math.max(0, game.timeLeft).toFixed(1)}`, W - 16, 25, {
+    size: 15, bold: true, align: 'right', color: low ? '#ff5040' : '#e8d6c4',
+  });
 }
 
-// small speaker label in the bottom-left corner (M toggles it)
-function drawSoundIndicator() {
-  const muted = !!(window.Sound && window.Sound.muted);
-  const missing = !window.Sound;
-  ctx.font = '11px monospace';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = muted || missing ? '#b8584a' : '#8a6a50';
-  ctx.fillText(missing ? 'SOUND N/A' : (muted ? 'SOUND OFF [M]' : 'SOUND ON [M]'), 12, game.height - 14);
-}
-
-// ---------- Shared UI helpers ----------
-function drawButton(r, label, hover, color, active) {
-  ctx.fillStyle = hover ? color.hover : color.base;
-  ctx.fillRect(r.x, r.y, r.w, r.h);
-  ctx.strokeStyle = active ? '#ffffff' : '#ffd27a';
-  ctx.lineWidth = active ? 4 : 3;
-  ctx.strokeRect(r.x, r.y, r.w, r.h);
-  ctx.fillStyle = '#1a0f08';
-  ctx.font = 'bold 20px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + 7);
-  ctx.textAlign = 'left';
-}
-
-function drawStar(cx, cy, radius, filled) {
-  ctx.beginPath();
-  for (let i = 0; i < 10; i++) {
-    const r = i % 2 === 0 ? radius : radius * 0.45;
-    const a = -Math.PI / 2 + (i * Math.PI) / 5;
-    const x = cx + Math.cos(a) * r;
-    const y = cy + Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-  ctx.fillStyle = filled ? '#ffd27a' : 'rgba(255,255,255,0.12)';
-  ctx.fill();
-  ctx.strokeStyle = filled ? '#fff0b0' : '#6a5040';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-}
-
-const BTN_ORANGE = { base: '#c8641a', hover: '#ff9a3c' };
-const BTN_GREEN = { base: '#3c9a52', hover: '#6bdc82' };
-
-// ---------- Level loading ----------
-// Reads a level from LEVELS and rebuilds everything that depends on it.
-function loadLevel(n) {
-  const index = Math.max(1, Math.min(LEVELS.length, n)) - 1;
-  const L = LEVELS[index];
-
-  game.level = L.id;
-  game.levelData = L;
-  game.timeLimit = L.timeLimit;
-  game.timeLeft = L.timeLimit;
-  game.timeUp = false;
-  game.lastTickSec = 99;
-  game.floodFail = false;
-  game.loseReason = 'time';
-  game.complete = false;
-  game.endDelay = 0;
-  game.introTime = 0;
-  game.stars = 0;
-  game.toast.life = 0;
-
-  CONFIG.zone = L.zone;
-  CONFIG.holdTime = L.holdTime;
-  CONFIG.drainTime = L.drainTime;
-  LAYOUT.bridgeW = L.bridgeW;
-
-  setupPolariscopes();
-  setupBridges();
-  resetTutorial();
-  resetWater();
-  setupLevers();
-  setupCrusts();
-  clearFx();
-}
-
-// ---------- Game states ----------
-// menu    -> title screen, pick a level
-// playing -> the level runs (timer, filters, bridges)
-// win     -> every bridge highlighted
-// lose    -> timer ran out, or every needed lever drowned
-const levelButtons = [
-  { x: 290, y: 325, w: 180, h: 54 },
-  { x: 490, y: 325, w: 180, h: 54 }
-];
-const endButtons = {
-  retry: { x: 250, y: 335, w: 220, h: 46 },
-  menu:  { x: 490, y: 335, w: 220, h: 46 }
-};
-
-// put the current level back to its starting condition
-function resetLevel() {
-  loadLevel(game.level);
-}
-
-function startGame(level) {
-  if (level) game.level = level;
-  loadLevel(game.level);
-  game.state = 'playing';
-  canvas.style.cursor = 'default';
-  snd('start');
-  sound('musicStart', game.level);
-  showToast('Level ' + game.level + ': ' + game.levelData.name);
-}
-
-function goToMenu() {
-  game.state = 'menu';
-  loadLevel(game.level);
-  canvas.style.cursor = 'default';
-  sound('musicStop');
-  sound('setCharge', 0);
-}
-
-// switch to the win or lose screen
-function endGame(won) {
-  game.state = won ? 'win' : 'lose';
-  game.stateTime = 0;
-  sound('musicStop');
-  sound('setCharge', 0);
-  if (won) {
-    const ratio = game.timeLeft / game.timeLimit;
-    game.stars = ratio >= 0.5 ? 3 : (ratio >= 0.25 ? 2 : 1);
-    snd('win');
-    spawnConfetti();
-    addFlash('255, 240, 180', 0.18);
-  } else {
-    game.loseReason = game.floodFail && !game.timeUp ? 'flood' : 'time';
-    snd(game.loseReason === 'flood' ? 'flood' : 'lose');
-    addShake(5);
-    addFlash('255, 50, 30', 0.25);
-  }
-}
-
-function updateMenu(dt) {
-  let hoverIdx = -1;
-  for (let i = 0; i < levelButtons.length; i++) {
-    if (overRect(levelButtons[i])) hoverIdx = i;
-  }
-  canvas.style.cursor = hoverIdx >= 0 ? 'pointer' : 'default';
-
-  // hovering a button previews that level
-  if (hoverIdx >= 0 && game.level !== hoverIdx + 1) game.level = hoverIdx + 1;
-
-  // left / right arrows change the selected level
-  if (wasPressed('ArrowLeft')) { game.level = Math.max(1, game.level - 1); snd('ui'); }
-  if (wasPressed('ArrowRight')) { game.level = Math.min(LEVELS.length, game.level + 1); snd('ui'); }
-
-  if (input.mouse.clicked && hoverIdx >= 0) startGame(hoverIdx + 1);
-  else if (wasPressed('Digit1')) startGame(1);
-  else if (wasPressed('Digit2')) startGame(2);
-  else if (wasPressed('Enter', 'Space')) startGame(game.level);
-}
-
-// sounds and music that follow what is happening on screen
-function updateSoundTriggers(dt) {
-  // chime the moment a filter reaches its zone
-  for (const p of polariscopes) {
-    if (p.inZone && !p.wasInZone) snd('zone');
-    p.wasInZone = p.inZone;
-  }
-
-  // charge hum rises with the best bridge progress among lit filters
-  let charge = 0;
-  for (const b of bridges) {
-    if (!b.done && polariscopes[b.source].inZone) charge = Math.max(charge, b.progress);
-  }
-  sound('setCharge', charge);
-
-  // music gets faster as time runs short or the water climbs
-  const timeTension = game.timeLeft < 20 && !game.timerPaused ? 1 - game.timeLeft / 20 : 0;
-  sound('setIntensity', Math.max(timeTension, waterFraction() * 0.6));
-
-  // a beep every second during the last ten seconds
-  if (!game.timerPaused && !game.complete && !game.timeUp && game.timeLeft > 0 && game.timeLeft <= 10) {
-    const s = Math.ceil(game.timeLeft);
-    if (s !== game.lastTickSec) {
-      snd('lowTick');
-      game.lastTickSec = s;
+function drawTutorial() {
+  if (!tut.active || game.state !== 'play') return;
+  const [title, body] = TUT_TEXT[tut.step];
+  const pw = 540, ph = 56, px = W / 2 - pw / 2, py = 50;
+  rr(px, py, pw, ph, 10);
+  ctx.fillStyle = 'rgba(10,6,4,0.84)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,90,0.7)'; ctx.lineWidth = 1.5; ctx.stroke();
+  text(title, W / 2, py + 22, { size: 13, bold: true, align: 'center', color: '#ffcf70' });
+  text(body, W / 2, py + 42, { size: 12, align: 'center', color: '#f0e4d6' });
+  if (tut.step === 0 || tut.step === 3) {
+    const b = bridges.find((v) => !v.done);
+    if (b) {
+      const ax = b.node.x, ay = b.node.y - b.node.r - 44 + Math.sin(game.clock * 5) * 5;
+      ctx.beginPath(); ctx.moveTo(ax, ay + 14); ctx.lineTo(ax - 10, ay); ctx.lineTo(ax + 10, ay); ctx.closePath();
+      ctx.fillStyle = '#ffcf70'; ctx.fill();
     }
   }
 }
 
-function updatePlaying(dt) {
-  if (wasPressed('Escape')) {
-    goToMenu();
-    return;
-  }
+/* ===== PHASE 8 / 9: Menu, ready, win and lose screens ==================== */
+const menuButtons = [
+  { x: W / 2 - 220, y: 380, w: 210, h: 60, level: 0, label: 'LEVEL 1', sub: 'Guided Start' },
+  { x: W / 2 + 10,  y: 380, w: 210, h: 60, level: 1, label: 'LEVEL 2', sub: 'Quench Hall' },
+];
 
-  game.introTime += dt;
-
-  updatePolariscopes(dt);
-  updateCrusts(dt);
-  updateWater(dt);
-  updateLevers(dt);
-  updateBridges(dt);
-  updateTutorial(dt);
-  updateHUD(dt);
-  updateSoundTriggers(dt);
-
-  // pointer cursor when hovering a lever
-  let overLever = false;
-  for (const L of levers) if (overRect(L.hit)) overLever = true;
-  canvas.style.cursor = overLever ? 'pointer' : 'default';
-
-  // short pause so the last flash or the final tick is visible, then switch screens
-  if (game.complete || game.timeUp || game.floodFail) {
-    game.endDelay += dt;
-    if (game.endDelay >= (game.complete ? 1.3 : 0.8)) endGame(game.complete);
-  }
-}
-
-// win and lose share the same controls
-function updateEnd(dt) {
-  game.stateTime += dt;
-
-  const over = overRect(endButtons.retry) || overRect(endButtons.menu);
-  canvas.style.cursor = over && game.stateTime > 0.4 ? 'pointer' : 'default';
-
-  // ignore input briefly so a stray key or click does not skip the screen
-  if (game.stateTime < 0.4) return;
-
-  if ((input.mouse.clicked && overRect(endButtons.retry)) || wasPressed('KeyR', 'Enter', 'Space')) {
-    startGame();
-  } else if ((input.mouse.clicked && overRect(endButtons.menu)) || wasPressed('Escape')) {
-    snd('ui');
-    goToMenu();
-  }
-}
+function dim(a) { ctx.fillStyle = `rgba(4,2,2,${a})`; ctx.fillRect(0, 0, W, H); }
 
 function drawMenu() {
-  const W = game.width;
+  drawScene();
+  dim(0.55);
+  text('CRUCIBLE', W / 2, 120, { size: 62, bold: true, align: 'center', color: '#ffb347', shadow: '#ff6a1a', blur: 26 });
+  text('POLARISCOPE', W / 2, 176, { size: 44, bold: true, align: 'center', color: '#9fd8ff', shadow: '#3fa0ff', blur: 20 });
+  text('Rotate the cross-filters. Light the stress lines. Beat the water.', W / 2, 218, { size: 15, align: 'center', color: '#e8d6c4' });
 
-  // dim the scene behind the menu
-  ctx.fillStyle = 'rgba(8, 4, 2, 0.68)';
-  ctx.fillRect(0, 0, W, game.height);
-
-  ctx.textAlign = 'center';
-
-  // title with a pulsing glow
-  const glow = 14 + Math.sin(game.time * 2.5) * 6;
-  ctx.shadowColor = '#ff7a1a';
-  ctx.shadowBlur = glow;
-  ctx.fillStyle = '#ffb066';
-  ctx.font = 'bold 46px monospace';
-  ctx.fillText('CRUCIBLE POLARISCOPE', W / 2, 120);
-  ctx.shadowBlur = 0;
-
-  ctx.fillStyle = '#c9a07a';
-  ctx.font = '16px monospace';
-  ctx.fillText('Reveal the stress lines before the slag cools', W / 2, 156);
-
-  // how to play
-  ctx.font = '14px monospace';
-  ctx.fillStyle = '#e8c9a0';
-  const lines = [
-    'Rotate each cross-filter until its meter turns green.',
-    'Hold the angle to reveal the stress lines in the bridge.',
-    'Highlight every bridge before the timer runs out.'
+  rr(W / 2 - 330, 240, 660, 118, 12);
+  ctx.fillStyle = 'rgba(10,6,4,0.75)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,90,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
+  const rows = [
+    ['MOUSE', 'click a dial to select  -  drag around it or scroll to rotate'],
+    ['KEYS', 'Q / E select  -  A / D rotate (Shift = fine)  -  X chip crust'],
+    ['LEVERS', '1-4 or Space or click to pull  -  Level 2 only'],
+    ['OTHER', 'P / Esc pause  -  R restart  -  M menu  -  Enter confirm'],
   ];
-  for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], W / 2, 212 + i * 26);
+  rows.forEach((r, i) => {
+    text(r[0], W / 2 - 310, 272 + i * 24, { size: 13, bold: true, color: '#ffcf70' });
+    text(r[1], W / 2 - 230, 272 + i * 24, { size: 13, color: '#e8d6c4' });
+  });
+
+  for (const btn of menuButtons) {
+    const hot = input.mouse.x >= btn.x && input.mouse.x <= btn.x + btn.w && input.mouse.y >= btn.y && input.mouse.y <= btn.y + btn.h;
+    rr(btn.x, btn.y, btn.w, btn.h, 10);
+    ctx.fillStyle = hot ? 'rgba(255,140,40,0.35)' : 'rgba(20,12,8,0.85)'; ctx.fill();
+    ctx.strokeStyle = hot ? '#ffcf70' : 'rgba(255,190,90,0.6)'; ctx.lineWidth = 2; ctx.stroke();
+    text(btn.label, btn.x + btn.w / 2, btn.y + 26, { size: 18, bold: true, align: 'center', color: '#ffb347' });
+    text(btn.sub, btn.x + btn.w / 2, btn.y + 46, { size: 13, align: 'center', color: '#e8d6c4' });
   }
-  ctx.fillStyle = '#8a6a50';
-  ctx.font = '13px monospace';
-  ctx.fillText('Rotate: drag / mouse wheel / A-D     Select: number keys, Tab, Q, E     Sound: M', W / 2, 300);
-
-  // level buttons (the selected level has a white border)
-  for (let i = 0; i < levelButtons.length; i++) {
-    const b = levelButtons[i];
-    drawButton(b, 'LEVEL ' + (i + 1), overRect(b), BTN_ORANGE, game.level === i + 1);
-  }
-
-  // description of the selected level
-  const L = LEVELS[game.level - 1];
-  ctx.fillStyle = '#ffd27a';
-  ctx.font = 'bold 15px monospace';
-  ctx.fillText(L.name, W / 2, 406);
-  ctx.fillStyle = '#c9a07a';
-  ctx.font = '13px monospace';
-  ctx.fillText(L.desc, W / 2, 428);
-
-  // blinking prompt
-  if (Math.floor(game.time * 1.6) % 2 === 0) {
-    ctx.fillStyle = '#ffd27a';
-    ctx.font = '13px monospace';
-    ctx.fillText('Click a level, press 1 / 2, or ENTER to start the selected one', W / 2, 470);
-  }
-
-  ctx.textAlign = 'left';
+  const blink = 0.55 + Math.sin(game.clock * 4) * 0.45;
+  text('Press ENTER to start Level 1', W / 2, 490, { size: 16, bold: true, align: 'center', color: '#fff', alpha: blink });
 }
 
-// win / lose overlay panel
-function drawEndScreen() {
-  const W = game.width;
+function drawReady() {
+  dim(0.6);
+  const L = game.level;
+  text(`LEVEL ${game.levelIndex + 1}`, W / 2, 190, { size: 22, bold: true, align: 'center', color: '#ffb347' });
+  text(L.name.toUpperCase(), W / 2, 240, { size: 48, bold: true, align: 'center', color: '#fff', shadow: '#ff6a1a', blur: 22 });
+  text(L.subtitle, W / 2, 274, { size: 16, align: 'center', color: '#9fd8ff' });
+  L.tips.forEach((t, i) => text(t, W / 2, 322 + i * 24, { size: 14, align: 'center', color: '#e8d6c4' }));
+  text(String(Math.max(1, Math.ceil(game.readyTimer))), W / 2, 440, { size: 70, bold: true, align: 'center', color: '#ffcf70', shadow: '#ff9a30', blur: 24 });
+  text('Enter = skip', W / 2, 480, { size: 12, align: 'center', color: '#9a8878' });
+}
+
+function drawEnd() {
+  dim(0.72);
   const won = game.state === 'win';
-  const flood = !won && game.loseReason === 'flood';
-  const a = Math.min(1, game.stateTime * 3);          // fade-in
-
-  // coloured tint over the scene
-  ctx.fillStyle = won ? `rgba(10, 40, 20, ${0.6 * a})` : `rgba(50, 8, 4, ${0.65 * a})`;
-  ctx.fillRect(0, 0, W, game.height);
-
-  ctx.save();
-  ctx.globalAlpha = a;
-  ctx.translate(0, (1 - a) * -24);
-
-  // panel
-  const px = 220, py = 120, pw = 520, ph = 290;
-  ctx.fillStyle = 'rgba(16, 9, 6, 0.94)';
-  ctx.fillRect(px, py, pw, ph);
-  ctx.strokeStyle = won ? '#7dff9a' : '#ff6a5a';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(px, py, pw, ph);
-
-  ctx.textAlign = 'center';
-
-  // heading
-  ctx.shadowColor = won ? '#7dff9a' : '#ff4a3a';
-  ctx.shadowBlur = 12;
-  ctx.fillStyle = won ? '#7dff9a' : '#ff6a5a';
-  ctx.font = 'bold 36px monospace';
-  ctx.fillText(won ? 'STAGE CLEARED' : (flood ? 'FLOODED' : 'SLAG COOLED'), W / 2, py + 52);
-  ctx.shadowBlur = 0;
-
-  ctx.fillStyle = '#8a6a50';
-  ctx.font = '13px monospace';
-  ctx.fillText('Level ' + game.level + ': ' + game.levelData.name, W / 2, py + 76);
+  const px = W / 2 - 260, py = 150, pw = 520, ph = 280;
+  rr(px, py, pw, ph, 14);
+  ctx.fillStyle = 'rgba(18,10,7,0.96)'; ctx.fill();
+  ctx.strokeStyle = won ? '#ffcf70' : '#ff5040'; ctx.lineWidth = 2.5; ctx.stroke();
+  const lit = bridges.filter((b) => b.done).length;
+  const blink = 0.6 + Math.sin(game.clock * 4) * 0.4;
 
   if (won) {
-    // stars appear one after another
-    for (let i = 0; i < 3; i++) {
-      const shown = game.stateTime > 0.3 + i * 0.3;
-      const filled = shown && i < game.stars;
-      drawStar(W / 2 + (i - 1) * 62, py + 120, 24, filled);
-    }
-
-    const used = game.timeLimit - game.timeLeft;
-    ctx.fillStyle = '#e8c9a0';
-    ctx.font = '16px monospace';
-    ctx.fillText('Time used: ' + used.toFixed(1) + 's   |   Time left: ' + game.timeLeft.toFixed(1) + 's', W / 2, py + 182);
-    ctx.fillStyle = '#c9a07a';
-    ctx.font = '14px monospace';
-    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 208);
+    const last = game.levelIndex === LEVELS.length - 1;
+    text(last ? 'HALL CLEARED!' : 'BRIDGES LIT!', W / 2, py + 66, { size: 42, bold: true, align: 'center', color: '#ffcf70', shadow: '#ff9a30', blur: 22 });
+    text(`Level ${game.levelIndex + 1} - ${game.level.name} complete`, W / 2, py + 108, { size: 15, align: 'center', color: '#e8d6c4' });
+    text(`Time ${game.timeUsed.toFixed(1)}s   |   Bridges ${lit}/${bridges.length}`, W / 2, py + 138, { size: 15, align: 'center', color: '#9fd8ff' });
+    text(last ? 'ENTER  -  back to menu' : 'ENTER  -  next level', W / 2, py + 196, { size: 18, bold: true, align: 'center', color: '#fff', alpha: blink });
+    text('R replay level   |   M or ESC menu', W / 2, py + 232, { size: 13, align: 'center', color: '#9a8878' });
   } else {
-    ctx.fillStyle = '#e8c9a0';
-    ctx.font = '16px monospace';
-    ctx.fillText(flood ? 'Every lever you still needed went under water.'
-                       : 'Time ran out before every bridge was checked.', W / 2, py + 120);
-    ctx.fillStyle = '#c9a07a';
-    ctx.font = '14px monospace';
-    ctx.fillText('Bridges highlighted: ' + game.bridgesDone + ' / ' + game.bridgesTotal, W / 2, py + 152);
-    ctx.fillStyle = '#8a6a50';
-    ctx.fillText(flood ? 'Tip: watch the red "!" and finish that bridge first.'
-                       : 'Tip: hold each filter in the green zone until the bar fills.', W / 2, py + 184);
-  }
-
-  // buttons
-  drawButton(endButtons.retry, won ? 'PLAY AGAIN' : 'TRY AGAIN', overRect(endButtons.retry), won ? BTN_GREEN : BTN_ORANGE);
-  drawButton(endButtons.menu, 'MENU', overRect(endButtons.menu), BTN_ORANGE);
-
-  // key hints
-  ctx.fillStyle = '#8a6a50';
-  ctx.font = '12px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('R / Enter: ' + (won ? 'play again' : 'try again') + '     Esc: menu     M: sound', W / 2, py + ph - 14);
-
-  ctx.textAlign = 'left';
-  ctx.restore();
-}
-
-// ---------- Update ----------
-function update(dt) {
-  game.time += dt;
-
-  if (game.state === 'menu') updateMenu(dt);
-  else if (game.state === 'playing') updatePlaying(dt);
-  else updateEnd(dt);                       // win or lose
-
-  updateBubbles(dt);
-  updateSteam(dt);
-  updateFx(dt);                             // particles, rings, shake, flash
-  sound('setWater', waterFraction());       // water ambience follows the tide
-
-  endInputFrame();   // must stay LAST in update
-}
-
-// ---------- Draw helpers ----------
-function drawBackground() {
-  ctx.drawImage(wallCanvas, 0, 0);
-
-  // furnace glow rising from the pool
-  const p = LAYOUT.pool;
-  const pulse = 0.28 + Math.sin(game.time * 2) * 0.05;
-  const glow = ctx.createRadialGradient(
-    p.x + p.w / 2, p.y, 20,
-    p.x + p.w / 2, p.y, 420
-  );
-  glow.addColorStop(0, `rgba(255,120,30,${pulse})`);
-  glow.addColorStop(1, 'rgba(255,120,30,0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, game.width, game.height);
-}
-
-function drawCeiling() {
-  // main beam
-  ctx.fillStyle = '#0f0a08';
-  ctx.fillRect(0, 0, game.width, LAYOUT.ceilingY);
-  ctx.fillStyle = '#2a1a12';
-  ctx.fillRect(0, LAYOUT.ceilingY - 6, game.width, 6);
-
-  // support pillars
-  const pillars = [0, 150, 810, 920];
-  for (const x of pillars) {
-    ctx.fillStyle = '#1b120d';
-    ctx.fillRect(x, LAYOUT.ceilingY, 40, LAYOUT.floorY - LAYOUT.ceilingY);
-    ctx.fillStyle = 'rgba(255,140,50,0.12)';
-    ctx.fillRect(x + 34, LAYOUT.ceilingY, 6, LAYOUT.floorY - LAYOUT.ceilingY);
-  }
-  // (hanging chains belong to each polariscope)
-}
-
-function drawFloor() {
-  const fy = LAYOUT.floorY;
-  ctx.fillStyle = '#17100c';
-  ctx.fillRect(0, fy, game.width, game.height - fy);
-
-  // top edge highlight
-  ctx.fillStyle = '#4a3326';
-  ctx.fillRect(0, fy, game.width, 4);
-
-  // metal floor plates
-  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-  ctx.lineWidth = 1;
-  for (let x = 0; x < game.width; x += 80) {
-    ctx.strokeRect(x, fy + 8, 80, game.height - fy - 8);
+    text('SYSTEM FAILURE', W / 2, py + 66, { size: 42, bold: true, align: 'center', color: '#ff5040', shadow: '#ff2010', blur: 22 });
+    text(game.loseReason, W / 2, py + 112, { size: 20, bold: true, align: 'center', color: '#ffb347' });
+    text(`Bridges lit ${lit}/${bridges.length}   |   Time ${game.timeUsed.toFixed(1)}s`, W / 2, py + 144, { size: 15, align: 'center', color: '#e8d6c4' });
+    text('ENTER or R  -  try again', W / 2, py + 196, { size: 18, bold: true, align: 'center', color: '#fff', alpha: blink });
+    text('M or ESC menu', W / 2, py + 232, { size: 13, align: 'center', color: '#9a8878' });
   }
 }
 
-function drawSlagPool() {
-  const p = LAYOUT.pool;
+/* ===== PHASE 1 / 8: Render + boot ======================================== */
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  if (game.state === 'menu') { drawMenu(); drawTrans(); return; }
 
-  // stone basin
-  ctx.fillStyle = '#2b1d15';
-  ctx.fillRect(p.x - 14, p.y - 8, p.w + 28, p.h + 12);
-
-  // molten body
-  const g = ctx.createLinearGradient(0, p.y, 0, p.y + p.h);
-  g.addColorStop(0, '#ffd27a');
-  g.addColorStop(0.4, '#ff8a1f');
-  g.addColorStop(1, '#b8330a');
-  ctx.fillStyle = g;
-
-  ctx.beginPath();
-  ctx.moveTo(p.x, p.y + p.h);
-  for (let x = 0; x <= p.w; x += 8) {
-    const wave = Math.sin(x * 0.04 + game.time * 2.2) * 3 +
-                 Math.sin(x * 0.09 - game.time * 1.4) * 2;
-    ctx.lineTo(p.x + x, p.y + wave);
-  }
-  ctx.lineTo(p.x + p.w, p.y + p.h);
-  ctx.closePath();
-  ctx.fill();
-
-  // bubbles
-  for (const b of bubbles) {
-    ctx.globalAlpha = Math.max(b.life, 0);
-    ctx.fillStyle = '#ffe3a8';
-    ctx.beginPath();
-    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-
-  // front rim
-  ctx.fillStyle = '#3a281c';
-  ctx.fillRect(p.x - 14, p.y + p.h - 4, p.w + 28, 8);
-}
-
-// ---------- Draw ----------
-function draw() {
-  ctx.clearRect(0, 0, game.width, game.height);
-
-  // the whole hall shakes; the HUD and menus stay steady
   ctx.save();
-  if (fx.shake > 0.15) {
-    ctx.translate((Math.random() - 0.5) * 2 * fx.shake, (Math.random() - 0.5) * 2 * fx.shake);
-  }
-  drawBackground();
-  drawCeiling();
-  drawFloor();
-  drawSlagPool();
-  drawBridges();
-  drawLevers();           // before the water so drowned levers look submerged
-  drawWater();            // in front of the pool, supports and levers, behind the filters
-  drawPolariscopes();
-  drawCrusts();           // on top of the filters they jam
-  drawParticles();        // sparks, debris, droplets, embers and confetti
-  drawRings();
+  applyShake();                       // Phase 17: whole scene shakes, HUD stays steady
+  drawScene();
+  for (const b of bridges) drawBridge(b);
+  for (const b of bridges) drawNode(b);
+  drawLevers();
+  drawWater();
+  drawParticles();
+  drawPopups();
   ctx.restore();
-
-  drawScreenFx();         // flash and the red low-time pulse
-
-  if (game.state === 'menu') {
-    drawMenu();
-    drawSoundIndicator();
-    return;
-  }
-
-  drawTutorialFocus();
   drawHUD();
-  drawTutorialPanel();
-  drawIntroPanel();
-
-  if (game.state === 'win' || game.state === 'lose') drawEndScreen();
-  drawSoundIndicator();
+  drawLeverHUD();
+  drawTutorial();
+  if (game.state === 'ready') drawReady();
+  else if (game.state === 'win' || game.state === 'lose') drawEnd();
+  else if (game.state === 'pause') drawPause();
+  drawTrans();
 }
 
-// ---------- Start ----------
-loadLevel(1);          // builds the scene behind the menu
-
-// ---------- Loop ----------
-let last = performance.now();
-function loop(now) {
-  const dt = Math.min((now - last) / 1000, 0.05);
-  last = now;
-  update(dt);
-  draw();
-  requestAnimationFrame(loop);
-}
-requestAnimationFrame(loop);
+buildBackground();
+initEmbers();
+requestAnimationFrame(frame);
